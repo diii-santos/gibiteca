@@ -128,11 +128,25 @@ h2 small{font-size:13px;font-weight:600;color:var(--mute)}
 .rrow input[type=range]{flex:1;accent-color:var(--acc);height:36px}
 .toast{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:rgb(17 16 21/.92);padding:12px 18px;border-radius:12px;font-weight:600;z-index:3;text-align:center;max-width:86%}
 .hint{font-size:13px;color:#a8a3b0;text-align:center}
+.abar{position:absolute;left:0;top:0;height:4px;width:0;background:var(--acc);z-index:3;pointer-events:none}
+.rdlg{background:#1c1a22;color:#f4f1ea;color-scheme:dark}
+.rdlg .seg{margin-bottom:12px}
+.rdlg .seg button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
+.rdlg p{color:#a8a3b0}
+.sw{display:flex;align-items:center;gap:12px;min-height:56px;margin-bottom:10px;cursor:pointer}
+.sw span{flex:1;display:grid}.sw small{color:#a8a3b0;font-size:13px}
+.sw input{position:absolute;opacity:0;width:1px;height:1px}
+.sw i{flex:none;width:52px;height:30px;border-radius:99px;background:#3a3644;position:relative;transition:background .2s}
+.sw i::after{content:"";position:absolute;left:3px;top:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:transform .2s}
+.sw input:checked+i{background:var(--acc)}.sw input:checked+i::after{transform:translateX(22px)}
+.sw input:focus-visible+i{outline:3px solid var(--acc);outline-offset:2px}
+.rdlg input[type=range]{accent-color:var(--acc);height:36px}
 </style>
 <div class="rd" id="rd" hidden>
   <div class="stage" id="stage">
     <div class="pg" id="pg"><canvas id="cv"></canvas><div class="ed" id="ed" hidden></div></div>
     <div class="veil" id="veil"></div>
+    <div class="abar" id="abar"></div>
     <div class="toast" id="toast" hidden></div>
   </div>
   <div class="rtop">
@@ -145,12 +159,25 @@ h2 small{font-size:13px;font-weight:600;color:var(--mute)}
     <div class="rrow"><input type="range" id="rRange" min="1" max="1" value="1" aria-label="Página"></div>
     <div class="rrow">
       <button id="rPrev" aria-label="Anterior">‹ Anterior</button>
-      <button id="rMode">Por Balão</button>
-      <button id="rEdit">Editar Balões</button>
-      <button id="rAI" hidden>Detectar Com IA</button>
+      <button id="rOpt">Opções</button>
+      <button id="rPlay" aria-label="Leitura Automática">▶ Auto</button>
+      <button id="rEdit" class="on" hidden>Concluir Edição</button>
       <button id="rNext" aria-label="Próximo">Próximo ›</button>
     </div>
   </div>
+  <dialog id="rDlg" class="rdlg">
+    <h3>Opções De Leitura</h3>
+    <label class="sw"><span><b>Ressaltar Diálogos</b><small>Cada balão salta da página, na ordem de leitura.</small></span><input type="checkbox" id="oHi"><i></i></label>
+    <label class="sw"><span><b>Leitura Automática</b><small>Avança sozinho, no tempo de cada balão.</small></span><input type="checkbox" id="oAuto"><i></i></label>
+    <div class="fld">
+      <div class="lb" id="oSpdL">Velocidade De Leitura</div>
+      <input type="range" id="oSpd" min="100" max="450" step="10" aria-labelledby="oSpdL">
+      <div class="seg"><button id="sp1">Lenta</button><button id="sp2">Normal</button><button id="sp3">Rápida</button></div>
+      <p id="oSpdTxt"></p>
+    </div>
+    <div class="seg"><button id="oEdit">Editar Balões Desta Página</button><button id="rAI" hidden>Detectar Com IA</button></div>
+    <div class="dact"><button id="rDlgOk" class="pri">Fechar</button></div>
+  </dialog>
 </div>
 
 <style>

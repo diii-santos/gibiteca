@@ -63,7 +63,7 @@ async function clearStore(store) {
 
 /* ---------- estado ---------- */
 const S = {
-  settings: { dir: "ltr", mode: "balloon", autoCovers: true, ai: false, folderId: "", folderName: "" },
+  settings: { dir: "ltr", mode: "balloon", autoCovers: true, ai: false, folderId: "", folderName: "", auto: false, wpm: 220 },
   drive: [], local: [], covers: {}, progress: {},
   filter: "Todas", q: ""
 };
@@ -601,6 +601,7 @@ async function openComic(id) {
   syncButtons();
 }
 function closeReader() {
+  stopAuto();
   if (popEl) { popEl.remove(); popEl = null; popKey = ""; }
   veil.classList.remove("on");
   $("rd").hidden = true; document.body.style.overflow = "";
@@ -853,6 +854,7 @@ function apply(animate = true) {
   if (b) showPop(b, v, animate); else hidePop();
   const bc = R.boxes.length;
   $("rPg").textContent = `${R.n} / ${R.total}` + (S.settings.mode === "balloon" && bc ? ` · Balão ${R.bi + 1}/${bc}` : "");
+  scheduleAuto(false);
 }
 async function step(d) {
   if (!R.doc || R.edit) return;
@@ -865,14 +867,87 @@ async function step(d) {
   await goPage(np, d < 0 ? "end" : "start");
 }
 function syncButtons() {
-  $("rMode").textContent = S.settings.mode === "balloon" ? "Por Balão" : "Página Inteira";
-  $("rMode").classList.toggle("on", S.settings.mode === "balloon");
-  $("rEdit").textContent = R.edit ? "Concluir" : "Editar Balões";
-  $("rEdit").classList.toggle("on", R.edit);
+  $("rEdit").hidden = !R.edit;
+  $("rOpt").hidden = $("rPlay").hidden = R.edit;
+  $("rPlay").textContent = S.settings.auto ? "❚❚ Pausar" : "▶ Auto";
+  $("rPlay").classList.toggle("on", !!S.settings.auto);
   $("rHint").hidden = !R.edit;
   $("ed").hidden = !R.edit;
   $("rAI").hidden = !IN_CLAUDE;
+  $("oHi").checked = S.settings.mode === "balloon";
+  $("oAuto").checked = !!S.settings.auto;
+  $("oSpd").value = S.settings.wpm;
+  $("oSpdTxt").textContent = `${S.settings.wpm} Palavras Por Minuto`;
+  [["sp1", 150], ["sp2", 220], ["sp3", 320]].forEach(([id, v]) => $(id).setAttribute("aria-pressed", S.settings.wpm === v));
 }
+
+/* ---------- leitura automática ---------- */
+const wordCache = new Map();
+// estima quantas palavras há num balão contando as letras (manchas escuras do tamanho de uma letra)
+function wordsIn(b) {
+  const key = R.c.id + ":" + R.n + ":" + [b.x, b.y, b.w, b.h].map(v => v.toFixed(3)).join(",");
+  if (wordCache.has(key)) return wordCache.get(key);
+  const cw = R.cv.width, ch = R.cv.height;
+  const sx = Math.round(b.x * cw), sy = Math.round(b.y * ch), sw = Math.max(1, Math.round(b.w * cw)), sh = Math.max(1, Math.round(b.h * ch));
+  const k = Math.min(1, 420 / sw), W = Math.max(4, Math.round(sw * k)), H = Math.max(4, Math.round(sh * k)), n = W * H;
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const x = c.getContext("2d", { willReadFrequently: true });
+  x.drawImage(R.cv, sx, sy, sw, sh, 0, 0, W, H);
+  const d = x.getImageData(0, 0, W, H).data, dk = new Uint8Array(n), seen = new Uint8Array(n), st = new Int32Array(n);
+  for (let i = 0; i < n; i++) dk[i] = (d[i * 4] * 299 + d[i * 4 + 1] * 587 + d[i * 4 + 2] * 114) / 1000 < 115 ? 1 : 0;
+  let letters = 0;
+  for (let p0 = 0; p0 < n; p0++) {
+    if (!dk[p0] || seen[p0]) continue;
+    let sp = 0, x0 = W, y0 = H, x1 = 0, y1 = 0;
+    st[sp++] = p0; seen[p0] = 1;
+    while (sp) {
+      const q = st[--sp], xx = q % W, yy = (q / W) | 0;
+      if (xx < x0) x0 = xx; if (xx > x1) x1 = xx; if (yy < y0) y0 = yy; if (yy > y1) y1 = yy;
+      if (xx > 0 && dk[q - 1] && !seen[q - 1]) { seen[q - 1] = 1; st[sp++] = q - 1; }
+      if (xx < W - 1 && dk[q + 1] && !seen[q + 1]) { seen[q + 1] = 1; st[sp++] = q + 1; }
+      if (yy > 0 && dk[q - W] && !seen[q - W]) { seen[q - W] = 1; st[sp++] = q - W; }
+      if (yy < H - 1 && dk[q + W] && !seen[q + W]) { seen[q + W] = 1; st[sp++] = q + W; }
+    }
+    const gh = y1 - y0 + 1, gw = x1 - x0 + 1;
+    if (gh >= 4 && gh <= H * 0.45 && gw <= W * 0.25) letters++;
+  }
+  const words = Math.max(1, Math.round(letters / 5.5));
+  wordCache.set(key, words);
+  return words;
+}
+const A = { t: 0, key: "" };
+function autoDuration() {
+  const wpm = S.settings.wpm || 220, ms = w => w / wpm * 60000;
+  const hi = S.settings.mode === "balloon" && R.boxes.length;
+  if (hi && R.bi < 0) return 1300;                       // visão geral da página antes do 1º balão
+  if (hi) return Math.max(1500, ms(wordsIn(R.boxes[R.bi])) + 900);
+  const total = R.boxes.reduce((a, b) => a + wordsIn(b), 0) || 25;
+  return Math.max(3000, ms(total) + 2500);                // página inteira: texto da página + tempo para ver a arte
+}
+function stopAuto() {
+  clearTimeout(A.t); A.t = 0; A.key = "";
+  const bar = $("abar"); bar.style.transition = "none"; bar.style.width = "0";
+}
+function scheduleAuto(force) {
+  const key = R.c ? R.c.id + ":" + R.n + ":" + R.bi + ":" + S.settings.mode : "";
+  if (!force && A.t && key === A.key) return;
+  stopAuto();
+  if (!S.settings.auto || !R.cv || R.edit || $("rd").hidden || $("rDlg").open || document.hidden) return;
+  const dur = autoDuration();
+  A.key = key;
+  const bar = $("abar");
+  bar.getBoundingClientRect();
+  bar.style.transition = `width ${dur}ms linear`; bar.style.width = "100%";
+  A.t = setTimeout(async () => {
+    A.t = 0; A.key = "";
+    if (S.settings.mode === "balloon" && R.boxes.length ? R.bi >= R.boxes.length - 1 && R.n >= R.total : R.n >= R.total) {
+      S.settings.auto = false; saveSettings(); syncButtons(); stopAuto(); toast("Fim Da Revista", 1500); return;
+    }
+    await step(1);
+  }, dur);
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) stopAuto(); else if (R.cv) scheduleAuto(true); });
+
 function drawEdit() {
   const cw = R.cv.width, ch = R.cv.height;
   $("ed").innerHTML = R.boxes.map((b, i) => `<div data-i="${i}" style="left:${b.x * cw}px;top:${b.y * ch}px;width:${b.w * cw}px;height:${b.h * ch}px"><span>${i + 1}</span></div>`).join("");
@@ -937,18 +1012,30 @@ $("rBack").onclick = closeReader;
 $("rPrev").onclick = () => step(-1);
 $("rNext").onclick = () => step(1);
 $("rRange").oninput = e => goPage(+e.target.value, "start");
-$("rMode").onclick = async () => {
-  S.settings.mode = S.settings.mode === "balloon" ? "page" : "balloon";
+$("rOpt").onclick = () => { syncButtons(); stopAuto(); $("rDlg").showModal(); };
+$("rDlgOk").onclick = () => $("rDlg").close();
+$("rDlg").addEventListener("close", () => { if (R.cv) scheduleAuto(true); });
+$("rPlay").onclick = () => {
+  S.settings.auto = !S.settings.auto; saveSettings(); syncButtons();
+  if (S.settings.auto) { toast("Leitura Automática Ligada", 1000); scheduleAuto(true); } else stopAuto();
+};
+$("oHi").onchange = e => {
+  S.settings.mode = e.target.checked ? "balloon" : "page";
   R.bi = -1; saveSettings(); syncButtons(); apply();
 };
-$("rEdit").onclick = () => {
-  R.edit = !R.edit;
-  if (R.edit) { drawEdit(); }
-  else R.bi = -1;
+$("oAuto").onchange = e => { S.settings.auto = e.target.checked; saveSettings(); syncButtons(); };
+$("oSpd").oninput = e => { S.settings.wpm = +e.target.value; saveSettings(); syncButtons(); };
+[["sp1", 150], ["sp2", 220], ["sp3", 320]].forEach(([id, v]) => $(id).onclick = () => { S.settings.wpm = v; saveSettings(); syncButtons(); });
+function setEdit(on) {
+  R.edit = on; stopAuto();
+  if (on) drawEdit(); else R.bi = -1;
   syncButtons(); apply();
-};
+}
+$("oEdit").onclick = () => { $("rDlg").close(); setEdit(true); };
+$("rEdit").onclick = () => setEdit(false);
 $("rAI").onclick = async () => {
   if (!R.cv) return;
+  $("rDlg").close();
   toast("Procurando Balões Com IA…");
   try {
     const b = await detectAI(R.cv);
