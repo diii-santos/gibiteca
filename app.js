@@ -354,6 +354,41 @@ function detectBalloons(img) {
     sat[i] = mx - mn;
     bright[i] = l >= 212 && mx - mn <= 45 ? 1 : 0;
   }
+  // remove as calhas brancas entre os quadros (faixas brancas longas e retas):
+  // sem isso, balões encostados na borda do quadro se juntam ao fundo da página
+  const gut = new Uint8Array(n), HR = W * 0.5, VR = H * 0.33;
+  for (let y = 0; y < H; y++) {
+    let x = 0;
+    while (x < W) {
+      if (!bright[y * W + x]) { x++; continue; }
+      let e = x; while (e < W && bright[y * W + e]) e++;
+      if (e - x >= HR) for (let k = x; k < e; k++) gut[y * W + k] = 1;
+      x = e;
+    }
+  }
+  for (let x = 0; x < W; x++) {
+    let y = 0;
+    while (y < H) {
+      if (!bright[y * W + x]) { y++; continue; }
+      let e = y; while (e < H && bright[e * W + x]) e++;
+      if (e - y >= VR) for (let k = y; k < e; k++) gut[k * W + x] = 1;
+      y = e;
+    }
+  }
+  for (let i = 0; i < n; i++) if (gut[i]) bright[i] = 0;
+  // "abertura" morfológica: corta fiapos brancos de 1–2 px que grudam balões em outras áreas
+  {
+    const er = new Uint8Array(n);
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+      const q = y * W + x;
+      er[q] = bright[q] && bright[q - 1] && bright[q + 1] && bright[q - W] && bright[q + W] && bright[q - W - 1] && bright[q - W + 1] && bright[q + W - 1] && bright[q + W + 1] ? 1 : 0;
+    }
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+      const q = y * W + x;
+      if (!bright[q]) continue;
+      bright[q] = er[q] || er[q - 1] || er[q + 1] || er[q - W] || er[q + W] || er[q - W - 1] || er[q - W + 1] || er[q + W - 1] || er[q + W + 1] ? 1 : 0;
+    }
+  }
   const lab = new Int32Array(n), st = new Int32Array(n), comps = [];
   let next = 0;
   for (let p0 = 0; p0 < n; p0++) {
@@ -372,6 +407,69 @@ function detectBalloons(img) {
       if (y < H - 1 && bright[q + W] && !lab[q + W]) { lab[q + W] = next; st[sp++] = q + W; }
     }
     comps.push({ id: next, x0, y0, x1, y1, area, edge });
+  }
+  function splitText(c, bw, bh) {
+    const whole = [{ x: c.x0 / W, y: c.y0 / H, w: bw / W, h: bh / H }];
+    if (bw * bh > 4e6) return whole;
+    // 1) letras: pixels escuros dentro do balão (entre a borda esquerda e a direita da área branca)
+    const g = new Uint8Array(bw * bh);
+    for (let y = c.y0; y <= c.y1; y++) {
+      let a = -1, b = -1;
+      for (let x = c.x0; x <= c.x1; x++) if (lab[y * W + x] === c.id) { if (a < 0) a = x; b = x; }
+      for (let x = a; x >= 0 && x <= b; x++) { const q = y * W + x; if (lab[q] !== c.id && lum[q] < 140) g[(y - c.y0) * bw + (x - c.x0)] = 1; }
+    }
+    const gl = new Int32Array(bw * bh), stk = new Int32Array(bw * bh), glyphs = [];
+    let gid = 0;
+    for (let p0 = 0; p0 < g.length; p0++) {
+      if (!g[p0] || gl[p0]) continue;
+      gid++; let sp = 0, x0 = bw, y0 = bh, x1 = 0, y1 = 0;
+      stk[sp++] = p0; gl[p0] = gid;
+      while (sp) {
+        const q = stk[--sp], x = q % bw, y = (q / bw) | 0;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= bw || yy >= bh) continue;
+          const r = yy * bw + xx;
+          if (g[r] && !gl[r]) { gl[r] = gid; stk[sp++] = r; }
+        }
+      }
+      const gh = y1 - y0 + 1, gw = x1 - x0 + 1;
+      if (gh >= H * 0.004 && gh <= H * 0.03 && gw <= W * 0.08) glyphs.push({ x0, y0, x1, y1, h: gh });
+    }
+    if (glyphs.length < 4) return whole;
+    const hs = glyphs.map(q => q.h).sort((p, q) => p - q), mh = hs[hs.length >> 1];
+    // 2) borra as letras para juntar palavras e linhas do mesmo balão
+    const rx = Math.max(2, Math.round(mh * 0.9)), ry = Math.max(2, Math.round(mh * 0.7));
+    const m = new Uint8Array(bw * bh);
+    for (const q of glyphs) for (let y = Math.max(0, q.y0 - ry); y <= Math.min(bh - 1, q.y1 + ry); y++)
+      m.fill(1, y * bw + Math.max(0, q.x0 - rx), y * bw + Math.min(bw - 1, q.x1 + rx) + 1);
+    // 3) blocos = áreas borradas separadas
+    const bl = new Int32Array(bw * bh), blocks = [];
+    let bid = 0;
+    for (let p0 = 0; p0 < m.length; p0++) {
+      if (!m[p0] || bl[p0]) continue;
+      bid++; let sp = 0, x0 = bw, y0 = bh, x1 = 0, y1 = 0;
+      stk[sp++] = p0; bl[p0] = bid;
+      while (sp) {
+        const q = stk[--sp], x = q % bw, y = (q / bw) | 0;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        if (x > 0 && m[q - 1] && !bl[q - 1]) { bl[q - 1] = bid; stk[sp++] = q - 1; }
+        if (x < bw - 1 && m[q + 1] && !bl[q + 1]) { bl[q + 1] = bid; stk[sp++] = q + 1; }
+        if (y > 0 && m[q - bw] && !bl[q - bw]) { bl[q - bw] = bid; stk[sp++] = q - bw; }
+        if (y < bh - 1 && m[q + bw] && !bl[q + bw]) { bl[q + bw] = bid; stk[sp++] = q + bw; }
+      }
+      blocks.push({ x0, y0, x1, y1 });
+    }
+    const big = blocks.filter(k => (k.x1 - k.x0) > mh * 2.5 && (k.y1 - k.y0) > mh * 1.2);
+    if (big.length < 2) return whole;
+    // 4) cada bloco vira uma caixa, com folga para pegar o branco e o contorno do balão
+    const pad = Math.round(mh * 0.6);
+    return big.map(k => {
+      const x0 = Math.max(c.x0, c.x0 + k.x0 - pad), y0 = Math.max(c.y0, c.y0 + k.y0 - pad);
+      const x1 = Math.min(c.x1, c.x0 + k.x1 + pad), y1 = Math.min(c.y1, c.y0 + k.y1 + pad);
+      return { x: x0 / W, y: y0 / H, w: (x1 - x0 + 1) / W, h: (y1 - y0 + 1) / H };
+    });
   }
   const out = [];
   for (const c of comps) {
@@ -408,8 +506,8 @@ function detectBalloons(img) {
     // letras têm bordas suavizadas (cinzas) e linhas de texto separadas por faixas brancas;
     // traços de desenho e onomatopeias são chapados e sem essas faixas
     const md = mid / Math.max(1, dark), bl = blankRows / rows;
-    if (md < 0.45 && bl < 0.4) continue;
-    if (flips <= 2 && bl < 0.5) continue;
+    if (md < 0.2 && bl < 0.3) continue;
+    if (flips <= 2 && bl < 0.5 && bw < W * 0.25) continue;
     if (span / (bw * bh) < 0.5) continue;           // forma "cheia", como elipse ou retângulo
     // contorno: o que encosta no balão por fora é quase todo traço escuro (borda e letras)
     let edgeN = 0, edgeD = 0;
@@ -423,7 +521,8 @@ function detectBalloons(img) {
     if (bad / span > 0.04) continue;                 // fogo, céu e cores não são balão
     const dr = dark / span;
     if (dr < 0.02 || dr > 0.4 || textRows / rows < 0.15) continue;
-    out.push({ x: c.x0 / W, y: c.y0 / H, w: bw / W, h: bh / H });
+    // vários balões grudados: agrupa as letras em blocos de texto; cada bloco vira um balão
+    for (const bx of splitText(c, bw, bh)) out.push(bx);
   }
   // junta caixas que se sobrepõem bastante e remove as contidas
   let merged = true;
@@ -452,7 +551,7 @@ function readingOrder(boxes, rtl) {
   return rows.flatMap(r => r.items.sort((p, q) => rtl ? (q.x + q.w) - (p.x + p.w) : p.x - q.x));
 }
 function detectOnCanvas(cv) {
-  const W = 520, H = Math.round(cv.height * W / cv.width);
+  const W = 900, H = Math.round(cv.height * W / cv.width);
   const c = document.createElement("canvas"); c.width = W; c.height = H;
   const ctx = c.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(cv, 0, 0, W, H);
@@ -600,7 +699,7 @@ function balloonMask(src) {
   let border = 0;
   for (let x = 0; x < W; x++) { if (lab[x] === best) border++; if (lab[(H - 1) * W + x] === best) border++; }
   for (let y = 0; y < H; y++) { if (lab[y * W] === best) border++; if (lab[y * W + W - 1] === best) border++; }
-  if (border > (W + H) * 2 * 0.2) return null; // vazou para fora do balão
+  if (border > (W + H) * 2 * 0.06) return null; // vazou para fora do balão (grudado em outro)
   // preenche os furos (as letras): tudo que não se alcança pela borda sem cruzar o balão
   const out = new Uint8Array(n); let sp = 0;
   const seed = q => { if (lab[q] !== best && !out[q]) { out[q] = 1; st[sp++] = q; } };
@@ -628,6 +727,16 @@ function balloonMask(src) {
   return c;
 }
 
+function whiteShare(cv) {
+  const W = 60, H = Math.max(4, Math.round(cv.height * W / cv.width));
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const x = c.getContext("2d", { willReadFrequently: true });
+  x.drawImage(cv, 0, 0, W, H);
+  const d = x.getImageData(0, 0, W, H).data;
+  let w = 0;
+  for (let p = 0; p < d.length; p += 4) { const mx = Math.max(d[p], d[p + 1], d[p + 2]), mn = Math.min(d[p], d[p + 1], d[p + 2]); if (mn >= 190 && mx - mn <= 45) w++; }
+  return w / (W * H);
+}
 let popEl = null, popKey = "";
 function hidePop() {
   if (!popEl) return;
@@ -652,13 +761,55 @@ function showPop(b, v, animate) {
   const ctx = el.getContext("2d");
   ctx.drawImage(R.cv, sx, sy, sw, sh, 0, 0, el.width, el.height);
   const mask = balloonMask(el);
+  let src = [sx, sy, sw, sh];
   if (mask) {
     ctx.globalCompositeOperation = "destination-in";
     ctx.imageSmoothingEnabled = true;
     ctx.drawImage(mask, 0, 0, el.width, el.height);
     ctx.globalCompositeOperation = "source-over";
+  } else if (whiteShare(el) >= 0.5) {
+    // balão grudado em outro: desenha um balão limpo (oval branco + contorno) com as letras originais
+    const ex = Math.round(b.w * cw * 0.2) + 8, ey = Math.round(b.h * ch * 0.28) + 8;
+    const tx = Math.round(b.x * cw), ty = Math.round(b.y * ch), tw = Math.round(b.w * cw), th = Math.round(b.h * ch);
+    const ox = tx - ex, oy = ty - ey, ow = tw + ex * 2, oh = th + ey * 2;
+    const k2 = Math.min(1, 1600 / Math.max(ow, oh));
+    el.width = Math.round(ow * k2); el.height = Math.round(oh * k2);
+    const lw = Math.max(3, el.width * 0.012);
+    ctx.fillStyle = "#fff"; ctx.strokeStyle = "#111"; ctx.lineWidth = lw;
+    ctx.beginPath(); ctx.ellipse(el.width / 2, el.height / 2, el.width / 2 - lw, el.height / 2 - lw, 0, 0, Math.PI * 2); ctx.fill();
+    // só as letras: pixels coloridos (desenho em volta) viram branco
+    const tc = document.createElement("canvas");
+    tc.width = Math.max(1, Math.round(tw * k2)); tc.height = Math.max(1, Math.round(th * k2));
+    const tctx = tc.getContext("2d", { willReadFrequently: true });
+    tctx.drawImage(R.cv, tx, ty, tw, th, 0, 0, tc.width, tc.height);
+    const id = tctx.getImageData(0, 0, tc.width, tc.height), dd = id.data;
+    for (let p = 0; p < dd.length; p += 4) {
+      const mx = Math.max(dd[p], dd[p + 1], dd[p + 2]), mn = Math.min(dd[p], dd[p + 1], dd[p + 2]);
+      if (mx - mn > 45 || mn > 170) dd[p] = dd[p + 1] = dd[p + 2] = 255;
+    }
+    {
+      // apaga traços que encostam na borda do recorte (pedaços do contorno de balões vizinhos)
+      const TW = tc.width, TH = tc.height, seen = new Uint8Array(TW * TH), st = [];
+      const ink = i => dd[i * 4] < 250;
+      const push = i => { if (!seen[i] && ink(i)) { seen[i] = 1; st.push(i); } };
+      for (let x = 0; x < TW; x++) { push(x); push((TH - 1) * TW + x); }
+      for (let y = 0; y < TH; y++) { push(y * TW); push(y * TW + TW - 1); }
+      while (st.length) {
+        const i = st.pop(), x = i % TW, y = (i / TW) | 0;
+        dd[i * 4] = dd[i * 4 + 1] = dd[i * 4 + 2] = 255;
+        if (x > 0) push(i - 1); if (x < TW - 1) push(i + 1); if (y > 0) push(i - TW); if (y < TH - 1) push(i + TW);
+      }
+    }
+    tctx.putImageData(id, 0, 0);
+    ctx.save();
+    ctx.beginPath(); ctx.ellipse(el.width / 2, el.height / 2, el.width / 2 - lw * 1.5, el.height / 2 - lw * 1.5, 0, 0, Math.PI * 2); ctx.clip();
+    ctx.globalCompositeOperation = "multiply";
+    ctx.drawImage(tc, (tx - ox) * k2, (ty - oy) * k2);
+    ctx.restore();
+    ctx.beginPath(); ctx.ellipse(el.width / 2, el.height / 2, el.width / 2 - lw, el.height / 2 - lw, 0, 0, Math.PI * 2); ctx.stroke();
+    src = [ox, oy, ow, oh];
   } else {
-    // sem formato claro (legenda, caixa ou balão marcado à mão): cartão de cantos arredondados
+    // legenda ou caixa colorida: cartão de cantos arredondados
     const r = Math.min(el.width, el.height) * 0.12;
     ctx.globalCompositeOperation = "destination-in";
     ctx.beginPath(); ctx.roundRect(0, 0, el.width, el.height, r); ctx.fill();
@@ -666,7 +817,7 @@ function showPop(b, v, animate) {
     ctx.lineWidth = Math.max(3, el.width * 0.012); ctx.strokeStyle = "#fff";
     ctx.beginPath(); ctx.roundRect(ctx.lineWidth / 2, ctx.lineWidth / 2, el.width - ctx.lineWidth, el.height - ctx.lineWidth, r); ctx.stroke();
   }
-  el.dataset.src = JSON.stringify([sx, sy, sw, sh]);
+  el.dataset.src = JSON.stringify(src);
   stage.insertBefore(el, $("toast"));
   popEl = el; popKey = key;
   placePop(el, b, v, true);
