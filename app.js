@@ -1,0 +1,734 @@
+/* Gibiteca — biblioteca e leitor de quadrinhos em PDF com leitura balão a balão.
+   Funciona com PDFs do próprio aparelho e, com o login do Google configurado
+   (config.js), com a pasta do Drive de cada pessoa. */
+{
+const CFG = window.GIBITECA_CONFIG || {};
+const $ = id => document.getElementById(id);
+const IN_CLAUDE = typeof window.claude?.use === "function";
+const DRIVE_OK = !!CFG.GOOGLE_CLIENT_ID && !IN_CLAUDE;
+const PDF_CDN = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/";
+
+/* ---------- pdf.js ---------- */
+const pdfjs = window.pdfjsLib;
+if (pdfjs) {
+  try {
+    const w = new Worker(URL.createObjectURL(new Blob([`importScripts("${PDF_CDN}pdf.worker.min.js")`], { type: "text/javascript" })));
+    pdfjs.GlobalWorkerOptions.workerPort = w;
+  } catch { pdfjs.GlobalWorkerOptions.workerSrc = PDF_CDN + "pdf.worker.min.js"; }
+}
+
+/* ---------- armazenamento local (IndexedDB) ---------- */
+let dbp = null;
+function idb() {
+  if (!dbp) dbp = new Promise((res, rej) => {
+    try {
+      const r = indexedDB.open("gibiteca", 1);
+      r.onupgradeneeded = () => { for (const s of ["kv", "covers", "blobs", "balloons"]) r.result.createObjectStore(s); };
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    } catch (e) { rej(e); }
+  }).catch(() => null);
+  return dbp;
+}
+const mem = { kv: new Map(), covers: new Map(), blobs: new Map(), balloons: new Map() };
+async function get(store, key) {
+  const d = await idb();
+  if (!d) return mem[store].get(key);
+  return new Promise(res => {
+    try { const r = d.transaction(store).objectStore(store).get(key); r.onsuccess = () => res(r.result); r.onerror = () => res(undefined); }
+    catch { res(mem[store].get(key)); }
+  });
+}
+async function put(store, key, val) {
+  mem[store].set(key, val);
+  const d = await idb();
+  if (!d) return;
+  return new Promise(res => {
+    try { const t = d.transaction(store, "readwrite"); t.objectStore(store).put(val, key); t.oncomplete = res; t.onerror = res; t.onabort = res; }
+    catch { res(); }
+  });
+}
+async function del(store, key) {
+  mem[store].delete(key);
+  const d = await idb();
+  if (!d) return;
+  return new Promise(res => { try { const t = d.transaction(store, "readwrite"); t.objectStore(store).delete(key); t.oncomplete = res; t.onerror = res; } catch { res(); } });
+}
+async function clearStore(store) {
+  mem[store].clear();
+  const d = await idb();
+  if (!d) return;
+  return new Promise(res => { try { const t = d.transaction(store, "readwrite"); t.objectStore(store).clear(); t.oncomplete = res; t.onerror = res; } catch { res(); } });
+}
+
+/* ---------- estado ---------- */
+const S = {
+  settings: { dir: "ltr", mode: "balloon", autoCovers: true, ai: false, folderId: "", folderName: "" },
+  drive: [], local: [], covers: {}, progress: {},
+  filter: "Todas", q: ""
+};
+const allComics = () => [...S.drive, ...S.local];
+
+/* ---------- utilidades ---------- */
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const cleanTitle = n => n.replace(/\.pdf$/i, "").replace(/[_]+/g, " ").replace(/\s+/g, " ").trim();
+function seriesFromName(n) {
+  const t = cleanTitle(n);
+  const s = t.replace(/[\s\-–#.,]*(vol(ume)?\.?|v\.?|n[º°o]?\.?|ed(i[çc][ãa]o)?\.?|cap(í|i)tulo|#)?\s*\d+\b.*$/i, "").trim();
+  return s.length >= 2 ? s : t;
+}
+const natCmp = (a, b) => a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" });
+const hue = s => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
+function status(t) { $("status").textContent = t || ""; }
+function b64ToBytes(b64) {
+  const out = new Uint8Array(Math.floor(b64.length * 3 / 4));
+  let o = 0;
+  const step = 1 << 22; // 4 MB, múltiplo de 4
+  for (let i = 0; i < b64.length; i += step) {
+    const bin = atob(b64.slice(i, i + step));
+    for (let j = 0; j < bin.length; j++) out[o++] = bin.charCodeAt(j);
+  }
+  return out.subarray(0, o);
+}
+
+/* ---------- Google Drive (login de cada pessoa) ---------- */
+const G = { token: null, exp: 0, client: null, pending: null, gisP: null, gapiP: null };
+function loadScript(src) {
+  return new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.async = true; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+}
+function gis() { return G.gisP ||= loadScript("https://accounts.google.com/gsi/client"); }
+async function getToken(interactive) {
+  if (G.token && Date.now() < G.exp - 60000) return G.token;
+  await gis();
+  if (!G.client) {
+    G.client = google.accounts.oauth2.initTokenClient({
+      client_id: CFG.GOOGLE_CLIENT_ID,
+      scope: "https://www.googleapis.com/auth/drive.readonly",
+      callback: r => {
+        const p = G.pending; G.pending = null;
+        if (r.error) return p?.rej(new Error(r.error));
+        G.token = r.access_token; G.exp = Date.now() + (r.expires_in || 3600) * 1000;
+        put("kv", "gSigned", true); renderAcct();
+        p?.res(G.token);
+      },
+      error_callback: e => { const p = G.pending; G.pending = null; p?.rej(new Error(e?.type || "login")); }
+    });
+  }
+  return new Promise((res, rej) => {
+    G.pending = { res, rej };
+    G.client.requestAccessToken({ prompt: interactive ? "" : "none" });
+  });
+}
+async function gfetch(url, opts = {}, retry = true) {
+  const t = await getToken(false).catch(() => getToken(true));
+  const r = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: "Bearer " + t } });
+  if (r.status === 401 && retry) { G.token = null; return gfetch(url, opts, false); }
+  if (!r.ok) throw new Error("Drive respondeu " + r.status);
+  return r;
+}
+function folderIdFrom(s) {
+  s = (s || "").trim();
+  const m = s.match(/folders\/([\w-]{10,})/) || s.match(/[?&]id=([\w-]{10,})/) || s.match(/^([\w-]{10,})$/);
+  return m ? m[1] : "";
+}
+async function listDrive() {
+  const root = S.settings.folderId;
+  if (!root) return;
+  status("Lendo A Pasta Do Drive…");
+  const out = [], queue = [{ id: root, name: "", depth: 0 }];
+  while (queue.length) {
+    const f = queue.shift();
+    let token = "";
+    do {
+      const q = encodeURIComponent(`'${f.id}' in parents and trashed = false`);
+      const fields = encodeURIComponent("nextPageToken,files(id,name,mimeType,size,thumbnailLink,modifiedTime)");
+      const r = await gfetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true${token ? "&pageToken=" + token : ""}`);
+      const j = await r.json();
+      for (const x of j.files || []) {
+        if (x.mimeType === "application/vnd.google-apps.folder" && f.depth < 4) queue.push({ id: x.id, name: x.name, depth: f.depth + 1 });
+        else if (x.mimeType === "application/pdf" || /\.pdf$/i.test(x.name)) {
+          out.push({ id: "g_" + x.id, fid: x.id, src: "drive", name: x.name, title: cleanTitle(x.name), series: f.depth ? f.name : seriesFromName(x.name), size: +x.size || 0, thumb: x.thumbnailLink || "" });
+        }
+      }
+      token = j.nextPageToken || "";
+    } while (token);
+    status(`Lendo A Pasta Do Drive… ${out.length} Revistas`);
+  }
+  S.drive = out;
+  await put("kv", "driveList", out);
+  status(`${out.length} Revistas No Drive`);
+  render();
+  coverQueue();
+}
+async function pickFolder() {
+  const t = await getToken(true);
+  if (!window.gapi) await (G.gapiP ||= loadScript("https://apis.google.com/js/api.js"));
+  await new Promise(r => gapi.load("picker", r));
+  const view = new google.picker.DocsView(google.picker.ViewId.FOLDERS).setIncludeFolders(true).setSelectFolderEnabled(true).setMimeTypes("application/vnd.google-apps.folder");
+  const b = new google.picker.PickerBuilder().addView(view).setOAuthToken(t).setDeveloperKey(CFG.GOOGLE_API_KEY).setTitle("Escolha A Pasta Das HQs")
+    .setCallback(d => {
+      if (d.action !== google.picker.Action.PICKED) return;
+      const doc = d.docs[0];
+      setFolder(doc.id, doc.name);
+    });
+  if (CFG.GOOGLE_APP_ID) b.setAppId(CFG.GOOGLE_APP_ID);
+  b.build().setVisible(true);
+}
+async function setFolder(id, name) {
+  S.settings.folderId = id; S.settings.folderName = name || "";
+  await saveSettings();
+  $("dlg").close();
+  try { await listDrive(); } catch (e) { status("Não Consegui Ler A Pasta: " + e.message); }
+}
+
+/* ---------- arquivos PDF ---------- */
+const docCache = new Map(); // id -> Promise<PDFDocumentProxy>
+const LRU_MAX = 400 * 1024 * 1024;
+async function bytesFor(c, onProg) {
+  const cached = await get("blobs", c.id);
+  if (cached) { touchLRU(c.id, cached.byteLength || cached.size || 0); return cached instanceof Blob ? new Uint8Array(await cached.arrayBuffer()) : new Uint8Array(cached); }
+  if (c.src !== "drive") throw new Error("Arquivo não encontrado neste aparelho");
+  const r = await gfetch(`https://www.googleapis.com/drive/v3/files/${c.fid}?alt=media&supportsAllDrives=true`);
+  const total = +r.headers.get("content-length") || c.size || 0;
+  const reader = r.body.getReader(), parts = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value); got += value.length;
+    onProg?.(got, total);
+  }
+  const buf = new Uint8Array(got); let o = 0;
+  for (const p of parts) { buf.set(p, o); o += p.length; }
+  if (got < 200 * 1024 * 1024) { await put("blobs", c.id, new Blob([buf])); touchLRU(c.id, got); }
+  return buf;
+}
+async function touchLRU(id, size) {
+  const idx = (await get("kv", "lru")) || [];
+  const rest = idx.filter(x => x.id !== id);
+  rest.push({ id, size, t: Date.now() });
+  let total = rest.reduce((a, x) => a + (x.size || 0), 0);
+  while (total > LRU_MAX && rest.length > 1) {
+    const i = rest.findIndex(x => !x.id.startsWith("l_"));
+    if (i < 0 || rest[i].id === id) break;
+    total -= rest[i].size || 0;
+    await del("blobs", rest[i].id);
+    rest.splice(i, 1);
+  }
+  put("kv", "lru", rest);
+}
+function openDoc(c, onProg) {
+  if (!docCache.has(c.id)) {
+    const p = bytesFor(c, onProg).then(data => pdfjs.getDocument({ data }).promise);
+    p.catch(() => docCache.delete(c.id));
+    docCache.set(c.id, p);
+    if (docCache.size > 3) { const k = docCache.keys().next().value; if (k !== c.id) { docCache.get(k).then(d => d.destroy()).catch(() => {}); docCache.delete(k); } }
+  }
+  return docCache.get(c.id);
+}
+async function renderPage(doc, n, targetW) {
+  const page = await doc.getPage(n);
+  const v1 = page.getViewport({ scale: 1 });
+  const scale = targetW / v1.width;
+  const vp = page.getViewport({ scale });
+  const cv = document.createElement("canvas");
+  cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
+  const ctx = cv.getContext("2d", { willReadFrequently: false });
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, cv.width, cv.height);
+  await page.render({ canvasContext: ctx, viewport: vp }).promise;
+  page.cleanup();
+  return cv;
+}
+
+/* ---------- capas ---------- */
+let coverBusy = false;
+async function makeCover(c, doc) {
+  const cv = await renderPage(doc, 1, 280);
+  const url = cv.toDataURL("image/jpeg", 0.72);
+  S.covers[c.id] = url;
+  await put("covers", c.id, url);
+  const p = S.progress[c.id] || {};
+  if (!p.total) { p.total = doc.numPages; S.progress[c.id] = p; saveProgress(); }
+}
+async function coverFromThumb(c) {
+  if (!c.thumb) return false;
+  try {
+    const r = await gfetch(c.thumb.replace(/=s\d+$/, "=s400"));
+    const b = await r.blob();
+    const url = await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(b); });
+    S.covers[c.id] = url; await put("covers", c.id, url);
+    return true;
+  } catch { return false; }
+}
+async function coverQueue() {
+  if (coverBusy || !S.settings.autoCovers) return;
+  coverBusy = true;
+  try {
+    const todo = allComics().filter(c => !S.covers[c.id]);
+    let i = 0;
+    for (const c of todo) {
+      i++;
+      status(`Gerando Capas: ${i} De ${todo.length}`);
+      try {
+        if (await coverFromThumb(c)) { renderCard(c); continue; }
+        const doc = await openDoc(c);
+        await makeCover(c, doc);
+        renderCard(c);
+      } catch (e) { /* segue para a próxima */ }
+    }
+    if (todo.length) { const k = allComics().length; status(`${k} ${k === 1 ? "Revista" : "Revistas"} Na Gibiteca`); }
+  } finally { coverBusy = false; }
+}
+
+/* ---------- progresso e ajustes ---------- */
+let progT = 0;
+function saveProgress() { clearTimeout(progT); progT = setTimeout(() => put("kv", "progress", S.progress), 400); }
+function saveSettings() { return put("kv", "settings", S.settings); }
+
+/* ---------- biblioteca ---------- */
+function coverHTML(c) {
+  const p = S.progress[c.id];
+  const pct = p?.total ? Math.round(((p.page || 1) / p.total) * 100) : 0;
+  const h = hue(c.series || c.title);
+  const img = S.covers[c.id] ? `<img alt="" src="${esc(S.covers[c.id])}" loading="lazy">` : `<div class="ph" style="--c1:hsl(${h} 70% 42%);--c2:hsl(${(h + 40) % 360} 60% 22%)">${esc(c.title)}</div>`;
+  return `<div class="cov">${img}${c.src === "local" ? '<span class="tag">No Aparelho</span>' : ""}${pct ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ""}</div>`;
+}
+function cardHTML(c) {
+  const p = S.progress[c.id];
+  const sub = p?.page && p?.total ? `Pág. ${p.page} De ${p.total}` : "";
+  return `<button class="card" data-id="${esc(c.id)}">${coverHTML(c)}<div class="ttl">${esc(c.title)}</div><div class="sub">${esc(sub)}</div></button>`;
+}
+function renderCard(c) {
+  document.querySelectorAll(`.card[data-id="${CSS.escape(c.id)}"] .cov`).forEach(el => { el.outerHTML = coverHTML(c); });
+}
+function render() {
+  const all = allComics();
+  $("empty").hidden = all.length > 0;
+  $("lib").hidden = all.length === 0;
+  const series = [...new Set(all.map(c => c.series))].sort(natCmp);
+  const chips = ["Todas", "Lendo", ...series];
+  if (!chips.includes(S.filter)) S.filter = "Todas";
+  $("chips").innerHTML = all.length ? chips.map(s => `<button class="chip" aria-pressed="${s === S.filter}" data-s="${esc(s)}">${esc(s)}</button>`).join("") : "";
+  const q = S.q.toLowerCase();
+  let list = all.filter(c => !q || c.title.toLowerCase().includes(q) || c.series.toLowerCase().includes(q));
+  const reading = list.filter(c => { const p = S.progress[c.id]; return p?.page > 1 && p.page < (p.total || 1e9); }).sort((a, b) => (S.progress[b.id].t || 0) - (S.progress[a.id].t || 0));
+  if (S.filter === "Lendo") list = reading;
+  else if (S.filter !== "Todas") list = list.filter(c => c.series === S.filter);
+  $("cont").innerHTML = S.filter === "Todas" && reading.length && !q ? `<h2>Continue De Onde Parou</h2><div class="row">${reading.slice(0, 12).map(cardHTML).join("")}</div>` : "";
+  const groups = {};
+  for (const c of list) (groups[c.series] ||= []).push(c);
+  $("groups").innerHTML = Object.keys(groups).sort(natCmp).map(s => {
+    const items = groups[s].sort((a, b) => natCmp(a.title, b.title));
+    return `<h2>${esc(s)} <small>${items.length} ${items.length > 1 ? "Edições" : "Edição"}</small></h2><div class="grid">${items.map(cardHTML).join("")}</div>`;
+  }).join("") || (all.length ? `<p class="sub">Nada Encontrado.</p>` : "");
+}
+
+/* ---------- adicionar do aparelho ---------- */
+async function addLocal(files) {
+  let n = 0;
+  for (const f of files) {
+    if (!/pdf$/i.test(f.type) && !/\.pdf$/i.test(f.name)) continue;
+    const id = "l_" + (f.name + f.size).split("").reduce((h, c) => (h * 33 + c.charCodeAt(0)) >>> 0, 5381).toString(36);
+    if (S.local.some(c => c.id === id)) continue;
+    status(`Guardando ${f.name}…`);
+    await put("blobs", id, f);
+    S.local.push({ id, src: "local", name: f.name, title: cleanTitle(f.name), series: seriesFromName(f.name), size: f.size });
+    n++;
+  }
+  await put("kv", "localList", S.local);
+  status(n ? `${n} ${n > 1 ? "Revistas Adicionadas" : "Revista Adicionada"}` : "");
+  render();
+  coverQueue();
+}
+
+/* ---------- detecção de balões (no aparelho) ---------- */
+function detectBalloons(img) {
+  const { width: W, height: H, data } = img, n = W * H;
+  const lum = new Uint8Array(n), bright = new Uint8Array(n), sat = new Uint8Array(n);
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const r = data[p], g = data[p + 1], b = data[p + 2];
+    const l = (r * 299 + g * 587 + b * 114) / 1000;
+    lum[i] = l;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    sat[i] = mx - mn;
+    bright[i] = l >= 212 && mx - mn <= 45 ? 1 : 0;
+  }
+  const lab = new Int32Array(n), st = new Int32Array(n), comps = [];
+  let next = 0;
+  for (let p0 = 0; p0 < n; p0++) {
+    if (!bright[p0] || lab[p0]) continue;
+    next++;
+    let sp = 0, area = 0, x0 = W, y0 = H, x1 = 0, y1 = 0, edge = false;
+    st[sp++] = p0; lab[p0] = next;
+    while (sp) {
+      const q = st[--sp], x = q % W, y = (q / W) | 0;
+      area++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x === 0 || y === 0 || x === W - 1 || y === H - 1) edge = true;
+      if (x > 0 && bright[q - 1] && !lab[q - 1]) { lab[q - 1] = next; st[sp++] = q - 1; }
+      if (x < W - 1 && bright[q + 1] && !lab[q + 1]) { lab[q + 1] = next; st[sp++] = q + 1; }
+      if (y > 0 && bright[q - W] && !lab[q - W]) { lab[q - W] = next; st[sp++] = q - W; }
+      if (y < H - 1 && bright[q + W] && !lab[q + W]) { lab[q + W] = next; st[sp++] = q + W; }
+    }
+    comps.push({ id: next, x0, y0, x1, y1, area, edge });
+  }
+  const out = [];
+  for (const c of comps) {
+    const bw = c.x1 - c.x0 + 1, bh = c.y1 - c.y0 + 1;
+    if (c.area < n * 0.0007 || c.area > n * 0.09) continue;
+    if (c.edge && c.area > n * 0.01) continue;
+    if (bw < W * 0.03 || bh < H * 0.012) continue;
+    const ar = bw / bh;
+    if (ar > 7 || ar < 1 / 7) continue;
+    if (c.area / (bw * bh) < 0.3) continue;
+    // interior: só branco do balão, texto escuro e cinzas (sem cores fortes)
+    let span = 0, bad = 0, dark = 0, rows = 0, textRows = 0;
+    for (let y = c.y0; y <= c.y1; y++) {
+      let a = -1, b = -1;
+      for (let x = c.x0; x <= c.x1; x++) if (lab[y * W + x] === c.id) { if (a < 0) a = x; b = x; }
+      if (a < 0) continue;
+      rows++;
+      let prev = 0, tr = 0;
+      for (let x = a; x <= b; x++) {
+        const q = y * W + x;
+        span++;
+        if (lab[q] === c.id) { if (prev) { tr++; prev = 0; } continue; }
+        if (sat[q] > 55 && lum[q] >= 115) bad++;
+        if (lum[q] < 140) { dark++; if (!prev) { tr++; prev = 1; } }
+      }
+      if (tr >= 4) textRows++;
+    }
+    if (!span || !rows) continue;
+    if (span / (bw * bh) < 0.5) continue;           // forma "cheia", como elipse ou retângulo
+    if (bad / span > 0.04) continue;                 // fogo, céu e cores não são balão
+    const dr = dark / span;
+    if (dr < 0.02 || dr > 0.4 || textRows / rows < 0.15) continue;
+    out.push({ x: c.x0 / W, y: c.y0 / H, w: bw / W, h: bh / H });
+  }
+  // junta caixas que se sobrepõem bastante e remove as contidas
+  let merged = true;
+  while (merged) {
+    merged = false;
+    for (let i = 0; i < out.length && !merged; i++) for (let j = i + 1; j < out.length && !merged; j++) {
+      const a = out[i], b = out[j];
+      const iw = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x), ih = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+      if (iw > 0 && ih > 0 && iw * ih > 0.25 * Math.min(a.w * a.h, b.w * b.h)) {
+        const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+        out[i] = { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
+        out.splice(j, 1); merged = true;
+      }
+    }
+  }
+  return out;
+}
+function readingOrder(boxes, rtl) {
+  const b = [...boxes].sort((p, q) => p.y - q.y);
+  const rows = [];
+  for (const x of b) {
+    const r = rows[rows.length - 1];
+    if (r && x.y < r.y + r.h * 0.6) { r.items.push(x); r.h = Math.max(r.h, x.y + x.h - r.y); }
+    else rows.push({ y: x.y, h: x.h, items: [x] });
+  }
+  return rows.flatMap(r => r.items.sort((p, q) => rtl ? (q.x + q.w) - (p.x + p.w) : p.x - q.x));
+}
+function detectOnCanvas(cv) {
+  const W = 520, H = Math.round(cv.height * W / cv.width);
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(cv, 0, 0, W, H);
+  return detectBalloons(ctx.getImageData(0, 0, W, H));
+}
+let samplerP = null;
+function sampler() { return samplerP ||= (IN_CLAUDE ? window.claude.use("sample").catch(() => null) : Promise.resolve(null)); }
+async function detectAI(cv) {
+  const sample = await sampler();
+  if (!sample) throw new Error("IA indisponível aqui");
+  const W = 1100, H = Math.round(cv.height * W / cv.width);
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  c.getContext("2d").drawImage(cv, 0, 0, W, H);
+  const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.82));
+  const rtl = S.settings.dir === "rtl";
+  const prompt = `You are looking at one comic book page. Find every speech balloon, thought balloon and narration caption box that contains text. Return JSON only: {"b":[[x0,y0,x1,y1],...]} with coordinates as integers from 0 to 1000 relative to the page width and height, listed in natural reading order (${rtl ? "manga: right to left, top to bottom" : "left to right, top to bottom, following the panels"}). Join balloons that are connected by a tail into one box. If there are none, return {"b":[]}.`;
+  const v = await sample.json(prompt, { images: [blob], modelTier: "default" });
+  const arr = Array.isArray(v?.b) ? v.b : [];
+  return arr.filter(a => Array.isArray(a) && a.length === 4).map(([x0, y0, x1, y1]) => ({ x: x0 / 1000, y: y0 / 1000, w: (x1 - x0) / 1000, h: (y1 - y0) / 1000, ai: 1 })).filter(b => b.w > 0.01 && b.h > 0.005);
+}
+
+/* ---------- leitor ---------- */
+const R = { c: null, doc: null, n: 1, total: 1, cv: null, boxes: [], bi: -1, edit: false, pre: new Map(), busy: 0, view: { s: 1, tx: 0, ty: 0 }, ui: true };
+const stage = $("stage"), pg = $("pg"), spot = $("spot");
+function toast(t, ms) {
+  const el = $("toast"); el.textContent = t; el.hidden = !t;
+  clearTimeout(toast.t); if (t && ms) toast.t = setTimeout(() => (el.hidden = true), ms);
+}
+async function openComic(id) {
+  const c = allComics().find(x => x.id === id);
+  if (!c) return;
+  R.c = c; R.pre.clear(); R.edit = false;
+  $("rd").hidden = false; $("rTitle").textContent = c.title;
+  document.body.style.overflow = "hidden";
+  pg.hidden = true;
+  toast("Abrindo…");
+  try {
+    R.doc = await openDoc(c, (g, t) => toast(t ? `Baixando… ${Math.round(g / t * 100)}%` : `Baixando… ${(g / 1048576).toFixed(1)} MB`));
+  } catch (e) { toast("Não Consegui Abrir: " + e.message); return; }
+  R.total = R.doc.numPages;
+  $("rRange").max = R.total;
+  if (!S.covers[c.id]) makeCover(c, R.doc).then(() => renderCard(c)).catch(() => {});
+  const p = S.progress[c.id];
+  await goPage(Math.min(Math.max(1, p?.page || 1), R.total), "start");
+  pg.hidden = false;
+  toast("");
+  syncButtons();
+}
+function closeReader() {
+  $("rd").hidden = true; document.body.style.overflow = "";
+  R.c = null; R.doc = null; render();
+}
+function targetWidth() { return Math.min(2600, Math.round(stage.clientWidth * (window.devicePixelRatio || 1) * 2.2)); }
+async function getRendered(n) {
+  if (!R.pre.has(n)) R.pre.set(n, renderPage(R.doc, n, targetWidth()));
+  const p = R.pre.get(n);
+  for (const k of R.pre.keys()) if (Math.abs(k - n) > 2) R.pre.delete(k);
+  return p;
+}
+async function boxesFor(n, cv) {
+  const key = R.c.id + ":" + n;
+  const saved = await get("balloons", key);
+  if (saved) return saved;
+  let b = null;
+  if (S.settings.ai && IN_CLAUDE) { try { b = await detectAI(cv); } catch { b = null; } }
+  if (!b) b = readingOrder(detectOnCanvas(cv), S.settings.dir === "rtl");
+  if (b.length && b[0].ai) await put("balloons", key, b);
+  return b;
+}
+async function goPage(n, at) {
+  const my = ++R.busy;
+  const cv = await getRendered(n);
+  if (my !== R.busy) return;
+  R.n = n;
+  const old = $("cv");
+  cv.id = "cv"; old.replaceWith(cv);
+  R.cv = cv;
+  pg.style.width = cv.width + "px"; pg.style.height = cv.height + "px";
+  R.boxes = await boxesFor(n, cv);
+  if (my !== R.busy) return;
+  R.bi = at === "end" && R.boxes.length && S.settings.mode === "balloon" ? R.boxes.length - 1 : -1;
+  pg.style.transition = "none";
+  apply();
+  pg.getBoundingClientRect();
+  pg.style.transition = "";
+  $("rPg").textContent = `${n} / ${R.total}`;
+  $("rRange").value = n;
+  S.progress[R.c.id] = { page: n, total: R.total, t: Date.now() };
+  saveProgress();
+  if (n < R.total) getRendered(n + 1);
+  if (R.edit) drawEdit();
+}
+function fitView() {
+  const vw = stage.clientWidth, vh = stage.clientHeight, cw = R.cv.width, ch = R.cv.height;
+  const s = Math.min(vw / cw, vh / ch);
+  return { s, tx: (vw - cw * s) / 2, ty: (vh - ch * s) / 2 };
+}
+function boxView(b) {
+  const vw = stage.clientWidth, vh = stage.clientHeight, cw = R.cv.width, ch = R.cv.height;
+  const pad = Math.max(b.w * cw, b.h * ch) * 0.12 + 10;
+  const x = b.x * cw - pad, y = b.y * ch - pad, w = b.w * cw + pad * 2, h = b.h * ch + pad * 2;
+  const top = R.ui ? 70 : 0, bot = R.ui ? 130 : 0;
+  const avail = vh - top - bot;
+  const fit = fitView().s;
+  const s = Math.max(fit, Math.min(vw * 0.94 / w, avail * 0.92 / h, fit * 5));
+  return { s, tx: vw / 2 - (x + w / 2) * s, ty: top + avail / 2 - (y + h / 2) * s };
+}
+function apply() {
+  if (!R.cv) return;
+  const b = S.settings.mode === "balloon" && !R.edit && R.bi >= 0 ? R.boxes[R.bi] : null;
+  const v = b ? boxView(b) : fitView();
+  R.view = v;
+  pg.style.transform = `translate(${v.tx}px,${v.ty}px) scale(${v.s})`;
+  if (b) {
+    const cw = R.cv.width, ch = R.cv.height, pad = Math.max(b.w * cw, b.h * ch) * 0.06 + 6;
+    Object.assign(spot.style, { left: b.x * cw - pad + "px", top: b.y * ch - pad + "px", width: b.w * cw + pad * 2 + "px", height: b.h * ch + pad * 2 + "px", boxShadow: `0 0 0 30000px rgb(8 8 10/.74),0 0 0 ${6 / v.s}px var(--acc)` });
+    spot.hidden = false;
+  } else spot.hidden = true;
+  const bc = R.boxes.length;
+  $("rPg").textContent = `${R.n} / ${R.total}` + (S.settings.mode === "balloon" && bc ? ` · Balão ${Math.max(0, R.bi) + (R.bi >= 0 ? 1 : 0)}/${bc}` : "");
+}
+async function step(d) {
+  if (!R.doc || R.edit) return;
+  if (S.settings.mode === "balloon" && R.boxes.length) {
+    const nb = R.bi + d;
+    if (nb >= -1 && nb < R.boxes.length) { R.bi = nb; apply(); return; }
+  }
+  const np = R.n + d;
+  if (np < 1 || np > R.total) { toast(np < 1 ? "Início Da Revista" : "Fim Da Revista", 1200); return; }
+  await goPage(np, d < 0 ? "end" : "start");
+}
+function syncButtons() {
+  $("rMode").textContent = S.settings.mode === "balloon" ? "Por Balão" : "Página Inteira";
+  $("rMode").classList.toggle("on", S.settings.mode === "balloon");
+  $("rEdit").textContent = R.edit ? "Concluir" : "Editar Balões";
+  $("rEdit").classList.toggle("on", R.edit);
+  $("rHint").hidden = !R.edit;
+  $("ed").hidden = !R.edit;
+  $("rAI").hidden = !IN_CLAUDE;
+}
+function drawEdit() {
+  const cw = R.cv.width, ch = R.cv.height;
+  $("ed").innerHTML = R.boxes.map((b, i) => `<div data-i="${i}" style="left:${b.x * cw}px;top:${b.y * ch}px;width:${b.w * cw}px;height:${b.h * ch}px"><span>${i + 1}</span></div>`).join("");
+}
+async function saveBoxes() {
+  R.boxes = readingOrder(R.boxes, S.settings.dir === "rtl");
+  await put("balloons", R.c.id + ":" + R.n, R.boxes);
+}
+function toPage(e) {
+  const r = pg.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+}
+
+/* gestos */
+let ptr = null;
+stage.addEventListener("pointerdown", e => {
+  if (!R.cv) return;
+  ptr = { x: e.clientX, y: e.clientY, t: Date.now(), p: toPage(e), draft: null };
+  stage.setPointerCapture(e.pointerId);
+});
+stage.addEventListener("pointermove", e => {
+  if (!ptr || !R.edit) return;
+  const p = toPage(e), a = ptr.p;
+  if (Math.abs(e.clientX - ptr.x) + Math.abs(e.clientY - ptr.y) < 12) return;
+  if (!ptr.draft) { ptr.draft = document.createElement("div"); ptr.draft.className = "draft"; $("ed").appendChild(ptr.draft); }
+  const cw = R.cv.width, ch = R.cv.height;
+  const x = Math.min(a.x, p.x), y = Math.min(a.y, p.y), w = Math.abs(p.x - a.x), h = Math.abs(p.y - a.y);
+  Object.assign(ptr.draft.style, { left: x * cw + "px", top: y * ch + "px", width: w * cw + "px", height: h * ch + "px" });
+  ptr.box = { x, y, w, h };
+});
+stage.addEventListener("pointerup", async e => {
+  if (!ptr) return;
+  const dx = e.clientX - ptr.x, dy = e.clientY - ptr.y, p = ptr;
+  ptr = null;
+  if (R.edit) {
+    if (p.draft) {
+      if (p.box && p.box.w > 0.02 && p.box.h > 0.01) { R.boxes.push(p.box); await saveBoxes(); }
+      drawEdit(); return;
+    }
+    const t = toPage(e);
+    const i = R.boxes.findIndex(b => t.x >= b.x && t.x <= b.x + b.w && t.y >= b.y && t.y <= b.y + b.h);
+    if (i >= 0) { R.boxes.splice(i, 1); await saveBoxes(); drawEdit(); }
+    return;
+  }
+  const rtl = S.settings.dir === "rtl";
+  if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) { step((dx < 0) !== rtl ? 1 : -1); return; }
+  const fx = (e.clientX - stage.getBoundingClientRect().left) / stage.clientWidth;
+  if (fx < 0.33) step(rtl ? 1 : -1);
+  else if (fx > 0.67) step(rtl ? -1 : 1);
+  else { R.ui = !R.ui; $("rd").classList.toggle("hide", !R.ui); setTimeout(apply, 260); }
+});
+stage.addEventListener("pointercancel", () => { ptr = null; });
+addEventListener("keydown", e => {
+  if ($("rd").hidden) return;
+  if (e.key === "ArrowRight" || e.key === " ") step(S.settings.dir === "rtl" ? -1 : 1);
+  else if (e.key === "ArrowLeft") step(S.settings.dir === "rtl" ? 1 : -1);
+  else if (e.key === "Escape") closeReader();
+});
+new ResizeObserver(() => { if (R.cv) apply(); }).observe(stage);
+
+$("rBack").onclick = closeReader;
+$("rPrev").onclick = () => step(-1);
+$("rNext").onclick = () => step(1);
+$("rRange").oninput = e => goPage(+e.target.value, "start");
+$("rMode").onclick = async () => {
+  S.settings.mode = S.settings.mode === "balloon" ? "page" : "balloon";
+  R.bi = -1; saveSettings(); syncButtons(); apply();
+};
+$("rEdit").onclick = () => {
+  R.edit = !R.edit;
+  if (R.edit) { drawEdit(); }
+  else R.bi = -1;
+  syncButtons(); apply();
+};
+$("rAI").onclick = async () => {
+  if (!R.cv) return;
+  toast("Procurando Balões Com IA…");
+  try {
+    const b = await detectAI(R.cv);
+    R.boxes = b; await put("balloons", R.c.id + ":" + R.n, b);
+    R.bi = -1; apply(); if (R.edit) drawEdit();
+    toast(b.length ? `${b.length} Balões Encontrados` : "Nenhum Balão Encontrado", 1500);
+  } catch (e) {
+    toast(e?.code === "rate_limited" ? "Limite De Uso Atingido. Tente Mais Tarde." : "A IA Não Respondeu Agora", 2200);
+  }
+};
+
+/* ---------- ajustes ---------- */
+function renderAcct() {
+  $("gBox").hidden = $("fBox").hidden = !DRIVE_OK;
+  $("eDrive").hidden = !DRIVE_OK;
+  $("gState").textContent = G.token ? (S.settings.folderName ? `Conectado · Pasta: ${S.settings.folderName}` : "Conectado") : "Desconectado";
+  $("gIn").hidden = !!G.token; $("gOut").hidden = !G.token;
+  $("fPick").hidden = !(DRIVE_OK && CFG.GOOGLE_API_KEY);
+  $("oAIw").hidden = !IN_CLAUDE;
+  $("dL").setAttribute("aria-pressed", S.settings.dir === "ltr");
+  $("dR").setAttribute("aria-pressed", S.settings.dir === "rtl");
+  $("oCov").checked = S.settings.autoCovers;
+  $("oAI").checked = S.settings.ai;
+  if (!DRIVE_OK) $("emptyMsg").textContent = IN_CLAUDE
+    ? "Esta é a versão de demonstração: adicione PDFs de quadrinhos do seu aparelho para testar a biblioteca e a leitura balão a balão."
+    : "Adicione PDFs de quadrinhos do seu aparelho. Para ler direto do Google Drive, configure o login no arquivo config.js.";
+}
+$("bSet").onclick = () => { renderAcct(); $("dlg").showModal(); };
+$("dOk").onclick = () => $("dlg").close();
+$("gIn").onclick = $("eDrive").onclick = async () => {
+  try { await getToken(true); renderAcct(); if (!S.settings.folderId) { renderAcct(); $("dlg").open || $("dlg").showModal(); } else listDrive(); }
+  catch (e) { status("Login Cancelado"); }
+};
+$("gOut").onclick = () => {
+  try { if (G.token) google.accounts.oauth2.revoke(G.token, () => {}); } catch {}
+  G.token = null; put("kv", "gSigned", false);
+  S.drive = []; put("kv", "driveList", []);
+  renderAcct(); render();
+};
+$("fPick").onclick = () => pickFolder().catch(e => status("Não Consegui Abrir O Seletor: " + e.message));
+$("fSave").onclick = () => {
+  const id = folderIdFrom($("fUrl").value);
+  if (!id) { $("fUrl").focus(); status("Link De Pasta Inválido"); return; }
+  setFolder(id, "");
+};
+$("dL").onclick = () => { S.settings.dir = "ltr"; saveSettings(); renderAcct(); };
+$("dR").onclick = () => { S.settings.dir = "rtl"; saveSettings(); renderAcct(); };
+$("oCov").onchange = e => { S.settings.autoCovers = e.target.checked; saveSettings(); if (e.target.checked) coverQueue(); };
+$("oAI").onchange = e => { S.settings.ai = e.target.checked; saveSettings(); };
+$("cClr").onclick = async () => {
+  const keep = new Set(S.local.map(c => c.id));
+  const idx = (await get("kv", "lru")) || [];
+  for (const x of idx) if (!keep.has(x.id)) await del("blobs", x.id);
+  await put("kv", "lru", idx.filter(x => keep.has(x.id)));
+  docCache.clear();
+  status("Cache Do Drive Limpo. Revistas Do Aparelho Foram Mantidas.");
+};
+
+/* ---------- biblioteca: eventos ---------- */
+$("bAdd").onclick = $("eAdd").onclick = () => $("file").click();
+$("file").onchange = e => { addLocal([...e.target.files]); e.target.value = ""; };
+$("q").oninput = e => { S.q = e.target.value; render(); };
+$("chips").onclick = e => { const b = e.target.closest(".chip"); if (b) { S.filter = b.dataset.s; render(); } };
+$("main").onclick = e => { const b = e.target.closest(".card"); if (b) openComic(b.dataset.id); };
+
+/* ---------- início ---------- */
+(async () => {
+  Object.assign(S.settings, (await get("kv", "settings")) || {});
+  S.local = (await get("kv", "localList")) || [];
+  S.drive = DRIVE_OK ? ((await get("kv", "driveList")) || []) : [];
+  S.progress = (await get("kv", "progress")) || {};
+  for (const c of allComics()) { const u = await get("covers", c.id); if (u) S.covers[c.id] = u; }
+  if (!pdfjs) status("Não Consegui Carregar O Leitor De PDF. Verifique A Internet.");
+  renderAcct(); syncButtons(); render();
+  coverQueue();
+  if (DRIVE_OK && (await get("kv", "gSigned")) && S.settings.folderId) {
+    getToken(false).then(() => { renderAcct(); return listDrive(); }).catch(() => status("Entre Com Google Para Atualizar A Pasta"));
+  }
+  if (!IN_CLAUDE && "serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+})();
+
+window.__gibiteca = { detectBalloons, readingOrder, seriesFromName };
+}

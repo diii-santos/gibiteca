@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Gibiteca</title>
+<meta name="claude:search" content="Gibiteca is a comic book library and PDF reader. People add comics from their device or their own Google Drive folder, browse covers grouped by series, and read page by page or balloon by balloon, with the view zooming onto each speech bubble in reading order. Dark reading app look, similar to a guided-view comic reader.">
+<meta name="theme-color" content="#111015">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bangers&family=Archivo:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f4f1ea,#111015);--card:light-dark(#fff,#1c1a22);--ink:light-dark(#16141a,#f4f1ea);--mute:light-dark(#5d5866,#a8a3b0);--line:light-dark(#ddd7cc,#2c2934);--acc:#ff5a4e;--acc-ink:#fff}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Archivo,system-ui,sans-serif;overflow-x:clip;-webkit-tap-highlight-color:transparent}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;border:0;border-radius:12px;min-height:44px;padding:0 16px;background:var(--card);border:1px solid var(--line);font-weight:600}
+button.pri{background:var(--acc);color:var(--acc-ink);border-color:var(--acc)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+[hidden]{display:none!important}
+.scroll{overflow-x:auto}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+header{position:sticky;top:0;z-index:5;background:var(--bg);padding:calc(10px + env(safe-area-inset-top)) 16px 10px;border-bottom:1px solid var(--line)}
+.hrow{display:flex;align-items:center;gap:10px;max-width:1240px;margin:0 auto}
+.logo{font:400 34px/1 Bangers,Archivo,sans-serif;letter-spacing:1px;margin:0;flex:1}
+.logo b{color:var(--acc);font-weight:400}
+.srch{max-width:1240px;margin:10px auto 0;display:flex;gap:8px}
+.srch input{flex:1;min-height:44px;border-radius:12px;border:1px solid var(--line);background:var(--card);padding:0 14px;font-size:16px}
+.chips{display:flex;gap:8px;max-width:1240px;margin:10px auto 0;padding-bottom:2px}
+.chip{flex:none;min-height:36px;border-radius:99px;padding:0 14px;font-size:14px}
+.chip[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.status{max-width:1240px;margin:8px auto 0;font-size:13px;color:var(--mute);min-height:18px}
+</style>
+<header>
+  <div class="hrow">
+    <h1 class="logo">Gibi<b>teca</b></h1>
+    <button id="bAdd" class="pri" aria-label="Adicionar Do Celular">+ Adicionar</button>
+    <button id="bSet" aria-label="Ajustes">Ajustes</button>
+  </div>
+  <div class="srch"><input id="q" type="search" placeholder="Buscar Revista Ou Série" aria-label="Buscar Revista Ou Série"></div>
+  <div class="chips scroll" id="chips"></div>
+  <div class="status" id="status" role="status"></div>
+  <input id="file" type="file" accept="application/pdf,.pdf" multiple hidden>
+</header>
+
+<style>
+main{max-width:1240px;margin:0 auto;padding:16px 16px 60px}
+h2{font:800 20px/1.2 Archivo,sans-serif;margin:22px 0 12px;display:flex;align-items:baseline;gap:8px}
+h2 small{font-size:13px;font-weight:600;color:var(--mute)}
+.row{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;padding-bottom:6px}
+.row .card{flex:0 0 124px;scroll-snap-align:start}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:16px 12px}
+.card{background:none;border:0;padding:0;text-align:left;min-height:0;border-radius:0;font-weight:400}
+.cov{position:relative;aspect-ratio:2/3;border-radius:10px;overflow:hidden;background:var(--card);border:1px solid var(--line);box-shadow:0 6px 18px rgb(0 0 0/.18)}
+.cov img{width:100%;height:100%;object-fit:cover;display:block}
+.ph{position:absolute;inset:0;display:flex;align-items:flex-end;padding:10px;font:400 20px/1.05 Bangers,sans-serif;letter-spacing:.5px;color:#fff;background:linear-gradient(160deg,var(--c1),var(--c2))}
+.bar{position:absolute;left:0;right:0;bottom:0;height:5px;background:rgb(0 0 0/.35)}
+.bar i{display:block;height:100%;background:var(--acc)}
+.tag{position:absolute;top:6px;left:6px;font-size:11px;font-weight:800;padding:2px 7px;border-radius:99px;background:rgb(0 0 0/.6);color:#fff}
+.ttl{font-size:14px;font-weight:600;line-height:1.25;margin-top:7px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.sub{font-size:12px;color:var(--mute)}
+.empty{display:grid;grid-template-columns:minmax(0,1fr);gap:18px;justify-items:center;text-align:center;padding:30px 8px}
+.empty svg{width:min(340px,90%);height:auto}
+.empty h2{justify-content:center;font-size:26px;margin:0}
+.empty p{margin:0;color:var(--mute);max-width:46ch}
+.empty .acts{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+</style>
+<main id="main">
+  <section class="empty" id="empty">
+    <svg viewBox="0 0 340 220" role="img" aria-label="Quadrinho com balão de fala">
+      <rect x="4" y="4" width="332" height="212" rx="14" fill="#1c1a22" stroke="#ff5a4e" stroke-width="4"/>
+      <rect x="20" y="20" width="140" height="180" rx="6" fill="#2b2833"/>
+      <rect x="172" y="20" width="148" height="84" rx="6" fill="#ff5a4e"/>
+      <rect x="172" y="116" width="148" height="84" rx="6" fill="#2b2833"/>
+      <ellipse cx="96" cy="68" rx="62" ry="34" fill="#fff"/>
+      <path d="M74 96 L62 126 L96 100Z" fill="#fff"/>
+      <rect x="58" y="56" width="76" height="7" rx="3" fill="#16141a"/>
+      <rect x="66" y="70" width="60" height="7" rx="3" fill="#16141a"/>
+      <circle cx="90" cy="160" r="26" fill="#3a3644"/><rect x="62" y="186" width="56" height="14" rx="6" fill="#3a3644"/>
+      <ellipse cx="246" cy="158" rx="52" ry="24" fill="#fff" stroke="#ff5a4e" stroke-width="4"/>
+      <rect x="214" y="152" width="64" height="7" rx="3" fill="#16141a"/>
+      <text x="246" y="74" text-anchor="middle" font-family="Bangers, sans-serif" font-size="34" fill="#fff">POW!</text>
+    </svg>
+    <h2>Sua Gibiteca Está Vazia</h2>
+    <p id="emptyMsg">Adicione PDFs de quadrinhos do celular ou entre com o Google para ler direto da sua pasta do Drive.</p>
+    <div class="acts">
+      <button class="pri" id="eAdd">Adicionar Do Celular</button>
+      <button id="eDrive" hidden>Entrar Com Google</button>
+    </div>
+  </section>
+  <section id="lib" hidden>
+    <div id="cont"></div>
+    <div id="groups"></div>
+  </section>
+</main>
+
+<style>
+.rd{position:fixed;inset:0;z-index:20;background:#0b0a0d;color:#f4f1ea;display:grid;grid-template-rows:auto minmax(0,1fr) auto;color-scheme:dark}
+.rtop,.rbot{display:flex;align-items:center;gap:8px;padding:8px 10px;background:rgb(17 16 21/.94);z-index:2;transition:transform .25s,opacity .25s}
+.rtop{padding-top:calc(8px + env(safe-area-inset-top))}
+.rbot{flex-direction:column;align-items:stretch;padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+.rd.hide .rtop{transform:translateY(-100%);opacity:0}.rd.hide .rbot{transform:translateY(100%);opacity:0}
+.rd button{background:#24212b;border-color:#34303d;color:#f4f1ea}
+.rd button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.rtitle{flex:1;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pgn{font-size:14px;color:#a8a3b0;white-space:nowrap}
+.stage{position:relative;overflow:hidden;touch-action:none;grid-row:1/4;grid-column:1}
+.rtop{grid-row:1;grid-column:1;align-self:start}.rbot{grid-row:3;grid-column:1;align-self:end}
+.pg{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform;transition:transform .5s cubic-bezier(.2,.8,.2,1)}
+.pg canvas{display:block;width:100%;height:100%;background:#fff}
+.spot{position:absolute;border-radius:16%;box-shadow:0 0 0 30000px rgb(8 8 10/.74),0 0 0 6px var(--acc);transition:all .45s cubic-bezier(.2,.8,.2,1);pointer-events:none}
+.ed{position:absolute;inset:0}
+.ed div{position:absolute;border:4px solid var(--acc);background:rgb(255 90 78/.14);border-radius:10px}
+.ed div span{position:absolute;left:-4px;top:-4px;background:var(--acc);color:#fff;font:800 28px/1 Archivo,sans-serif;padding:4px 10px;border-radius:8px 0 8px 0}
+.ed .draft{border-style:dashed;background:rgb(255 255 255/.12)}
+.rrow{display:flex;gap:8px;align-items:center}
+.rrow button{flex:1;padding:0 8px;font-size:14px}
+.rrow input[type=range]{flex:1;accent-color:var(--acc);height:36px}
+.toast{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:rgb(17 16 21/.92);padding:12px 18px;border-radius:12px;font-weight:600;z-index:3;text-align:center;max-width:86%}
+.hint{font-size:13px;color:#a8a3b0;text-align:center}
+</style>
+<div class="rd" id="rd" hidden>
+  <div class="stage" id="stage">
+    <div class="pg" id="pg"><canvas id="cv"></canvas><div class="spot" id="spot" hidden></div><div class="ed" id="ed" hidden></div></div>
+    <div class="toast" id="toast" hidden></div>
+  </div>
+  <div class="rtop">
+    <button id="rBack" aria-label="Voltar Para A Biblioteca">‹ Biblioteca</button>
+    <div class="rtitle" id="rTitle"></div>
+    <div class="pgn" id="rPg"></div>
+  </div>
+  <div class="rbot">
+    <div class="hint" id="rHint" hidden>Toque Num Balão Para Apagar · Arraste Para Criar Um Novo</div>
+    <div class="rrow"><input type="range" id="rRange" min="1" max="1" value="1" aria-label="Página"></div>
+    <div class="rrow">
+      <button id="rPrev" aria-label="Anterior">‹ Anterior</button>
+      <button id="rMode">Por Balão</button>
+      <button id="rEdit">Editar Balões</button>
+      <button id="rAI" hidden>Detectar Com IA</button>
+      <button id="rNext" aria-label="Próximo">Próximo ›</button>
+    </div>
+  </div>
+</div>
+
+<style>
+dialog{border:0;border-radius:18px;background:var(--card);color:var(--ink);padding:20px;width:min(520px,94vw);max-height:88vh}
+dialog::backdrop{background:rgb(0 0 0/.55)}
+dialog h3{margin:0 0 14px;font:800 22px/1.2 Archivo,sans-serif}
+.fld{display:grid;gap:6px;margin:0 0 16px}
+.fld label,.fld .lb{font-weight:600;font-size:14px}
+.fld input[type=text],.fld select{min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--bg);padding:0 12px;font-size:16px}
+.fld p{margin:0;font-size:13px;color:var(--mute)}
+.seg{display:flex;gap:8px;flex-wrap:wrap}.seg button{flex:1}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.ck{display:flex;gap:10px;align-items:center;min-height:44px}
+.ck input{width:22px;height:22px;accent-color:var(--acc)}
+.dact{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:6px}
+.acct{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+</style>
+<dialog id="dlg">
+  <h3>Ajustes</h3>
+  <div class="fld" id="gBox">
+    <div class="lb">Google Drive</div>
+    <div class="acct"><span id="gState" class="sub">Desconectado</span><button id="gIn" class="pri">Entrar Com Google</button><button id="gOut" hidden>Sair</button></div>
+    <p id="gNote"></p>
+  </div>
+  <div class="fld" id="fBox">
+    <label for="fUrl">Pasta Das HQs No Drive</label>
+    <input id="fUrl" type="text" inputmode="url" placeholder="Cole O Link Da Pasta">
+    <div class="seg"><button id="fPick" hidden>Escolher Pasta</button><button id="fSave" class="pri">Conectar Pasta</button></div>
+    <p>Subpastas viram séries na biblioteca. Só PDFs são listados.</p>
+  </div>
+  <div class="fld">
+    <div class="lb">Sentido De Leitura</div>
+    <div class="seg"><button id="dL" aria-pressed="true">Ocidental (Esq. → Dir.)</button><button id="dR" aria-pressed="false">Mangá (Dir. → Esq.)</button></div>
+  </div>
+  <div class="fld">
+    <label class="ck"><input type="checkbox" id="oCov" checked> Gerar Capas Automaticamente</label>
+    <label class="ck" id="oAIw" hidden><input type="checkbox" id="oAI"> Usar IA Para Achar Balões</label>
+  </div>
+  <div class="dact"><button id="cClr">Limpar Cache Do Aparelho</button><button id="dOk" class="pri">Fechar</button></div>
+</dialog>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
