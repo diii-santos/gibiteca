@@ -342,6 +342,7 @@ async function addLocal(files) {
 }
 
 /* ---------- detecção de balões (no aparelho) ---------- */
+let MIN_EDGE = 0.5;
 function detectBalloons(img) {
   const { width: W, height: H, data } = img, n = W * H;
   const lum = new Uint8Array(n), bright = new Uint8Array(n), sat = new Uint8Array(n);
@@ -382,24 +383,43 @@ function detectBalloons(img) {
     if (ar > 7 || ar < 1 / 7) continue;
     if (c.area / (bw * bh) < 0.3) continue;
     // interior: só branco do balão, texto escuro e cinzas (sem cores fortes)
-    let span = 0, bad = 0, dark = 0, rows = 0, textRows = 0;
+    let span = 0, bad = 0, dark = 0, mid = 0, rows = 0, textRows = 0, blankRows = 0, flips = 0, prevBlank = -1;
     for (let y = c.y0; y <= c.y1; y++) {
       let a = -1, b = -1;
       for (let x = c.x0; x <= c.x1; x++) if (lab[y * W + x] === c.id) { if (a < 0) a = x; b = x; }
       if (a < 0) continue;
       rows++;
-      let prev = 0, tr = 0;
+      let prev = 0, tr = 0, rowDark = 0;
       for (let x = a; x <= b; x++) {
         const q = y * W + x;
         span++;
         if (lab[q] === c.id) { if (prev) { tr++; prev = 0; } continue; }
         if (sat[q] > 55 && lum[q] >= 115) bad++;
-        if (lum[q] < 140) { dark++; if (!prev) { tr++; prev = 1; } }
+        if (lum[q] < 140) { dark++; rowDark++; if (!prev) { tr++; prev = 1; } }
+        else if (lum[q] < 205) mid++;
       }
       if (tr >= 4) textRows++;
+      const isBlank = rowDark === 0 ? 1 : 0;
+      blankRows += isBlank;
+      if (prevBlank >= 0 && isBlank !== prevBlank) flips++;
+      prevBlank = isBlank;
     }
     if (!span || !rows) continue;
+    // letras têm bordas suavizadas (cinzas) e linhas de texto separadas por faixas brancas;
+    // traços de desenho e onomatopeias são chapados e sem essas faixas
+    const md = mid / Math.max(1, dark), bl = blankRows / rows;
+    if (md < 0.45 && bl < 0.4) continue;
+    if (flips <= 2 && bl < 0.5) continue;
     if (span / (bw * bh) < 0.5) continue;           // forma "cheia", como elipse ou retângulo
+    // contorno: o que encosta no balão por fora é quase todo traço escuro (borda e letras)
+    let edgeN = 0, edgeD = 0;
+    for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) {
+      const q = y * W + x;
+      if (lab[q] !== c.id) continue;
+      const nb = [x > 0 ? q - 1 : -1, x < W - 1 ? q + 1 : -1, y > 0 ? q - W : -1, y < H - 1 ? q + W : -1];
+      for (const k of nb) { if (k < 0 || lab[k] === c.id) continue; edgeN++; if (lum[k] < 175) edgeD++; }
+    }
+    if (!edgeN || edgeD / edgeN < MIN_EDGE) continue;
     if (bad / span > 0.04) continue;                 // fogo, céu e cores não são balão
     const dr = dark / span;
     if (dr < 0.02 || dr > 0.4 || textRows / rows < 0.15) continue;
@@ -456,7 +476,7 @@ async function detectAI(cv) {
 
 /* ---------- leitor ---------- */
 const R = { c: null, doc: null, n: 1, total: 1, cv: null, boxes: [], bi: -1, edit: false, pre: new Map(), busy: 0, view: { s: 1, tx: 0, ty: 0 }, ui: true };
-const stage = $("stage"), pg = $("pg"), spot = $("spot");
+const stage = $("stage"), pg = $("pg"), veil = $("veil");
 function toast(t, ms) {
   const el = $("toast"); el.textContent = t; el.hidden = !t;
   clearTimeout(toast.t); if (t && ms) toast.t = setTimeout(() => (el.hidden = true), ms);
@@ -482,6 +502,8 @@ async function openComic(id) {
   syncButtons();
 }
 function closeReader() {
+  if (popEl) { popEl.remove(); popEl = null; popKey = ""; }
+  veil.classList.remove("on");
   $("rd").hidden = true; document.body.style.overflow = "";
   R.c = null; R.doc = null; render();
 }
@@ -513,6 +535,7 @@ async function goPage(n, at) {
   pg.style.width = cv.width + "px"; pg.style.height = cv.height + "px";
   R.boxes = await boxesFor(n, cv);
   if (my !== R.busy) return;
+  if (popEl) { popEl.remove(); popEl = null; popKey = ""; }
   R.bi = at === "end" && R.boxes.length && S.settings.mode === "balloon" ? R.boxes.length - 1 : -1;
   pg.style.transition = "none";
   apply();
@@ -530,29 +553,155 @@ function fitView() {
   const s = Math.min(vw / cw, vh / ch);
   return { s, tx: (vw - cw * s) / 2, ty: (vh - ch * s) / 2 };
 }
-function boxView(b) {
+// visão de contexto: a página aproxima um pouco em volta do balão, sem sair da tela
+function contextView(b) {
   const vw = stage.clientWidth, vh = stage.clientHeight, cw = R.cv.width, ch = R.cv.height;
-  const pad = Math.max(b.w * cw, b.h * ch) * 0.12 + 10;
-  const x = b.x * cw - pad, y = b.y * ch - pad, w = b.w * cw + pad * 2, h = b.h * ch + pad * 2;
-  const top = R.ui ? 70 : 0, bot = R.ui ? 130 : 0;
-  const avail = vh - top - bot;
-  const fit = fitView().s;
-  const s = Math.max(fit, Math.min(vw * 0.94 / w, avail * 0.92 / h, fit * 5));
-  return { s, tx: vw / 2 - (x + w / 2) * s, ty: top + avail / 2 - (y + h / 2) * s };
+  const fit = fitView();
+  const s = fit.s * CONTEXT_ZOOM;
+  const cx = (b.x + b.w / 2) * cw, cy = (b.y + b.h / 2) * ch;
+  const clamp = (t, page, view) => page <= view ? (view - page) / 2 : Math.min(0, Math.max(view - page, t));
+  return { s, tx: clamp(vw / 2 - cx * s, cw * s, vw), ty: clamp(vh / 2 - cy * s, ch * s, vh) };
 }
-function apply() {
+const CONTEXT_ZOOM = 1.5;
+
+// recorta o formato do balão (área branca + texto + contorno) para ele "saltar" da página
+function balloonMask(src) {
+  const L = 200, k = Math.min(1, L / Math.max(src.width, src.height));
+  const W = Math.max(8, Math.round(src.width * k)), H = Math.max(8, Math.round(src.height * k)), n = W * H;
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(src, 0, 0, W, H);
+  const d = ctx.getImageData(0, 0, W, H).data;
+  const br = new Uint8Array(n);
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const r = d[p], g = d[p + 1], bb = d[p + 2];
+    const l = (r * 299 + g * 587 + bb * 114) / 1000;
+    br[i] = l >= 200 && Math.max(r, g, bb) - Math.min(r, g, bb) <= 60 ? 1 : 0;
+  }
+  const lab = new Int32Array(n), st = new Int32Array(n);
+  let best = 0, bestA = 0, id = 0;
+  for (let p0 = 0; p0 < n; p0++) {
+    if (!br[p0] || lab[p0]) continue;
+    id++;
+    let sp = 0, area = 0, central = false;
+    st[sp++] = p0; lab[p0] = id;
+    while (sp) {
+      const q = st[--sp], x = q % W, y = (q / W) | 0;
+      area++;
+      if (x > W * 0.3 && x < W * 0.7 && y > H * 0.3 && y < H * 0.7) central = true;
+      if (x > 0 && br[q - 1] && !lab[q - 1]) { lab[q - 1] = id; st[sp++] = q - 1; }
+      if (x < W - 1 && br[q + 1] && !lab[q + 1]) { lab[q + 1] = id; st[sp++] = q + 1; }
+      if (y > 0 && br[q - W] && !lab[q - W]) { lab[q - W] = id; st[sp++] = q - W; }
+      if (y < H - 1 && br[q + W] && !lab[q + W]) { lab[q + W] = id; st[sp++] = q + W; }
+    }
+    if (central && area > bestA) { bestA = area; best = id; }
+  }
+  if (!best || bestA < n * 0.2) return null;
+  let border = 0;
+  for (let x = 0; x < W; x++) { if (lab[x] === best) border++; if (lab[(H - 1) * W + x] === best) border++; }
+  for (let y = 0; y < H; y++) { if (lab[y * W] === best) border++; if (lab[y * W + W - 1] === best) border++; }
+  if (border > (W + H) * 2 * 0.2) return null; // vazou para fora do balão
+  // preenche os furos (as letras): tudo que não se alcança pela borda sem cruzar o balão
+  const out = new Uint8Array(n); let sp = 0;
+  const seed = q => { if (lab[q] !== best && !out[q]) { out[q] = 1; st[sp++] = q; } };
+  for (let x = 0; x < W; x++) { seed(x); seed((H - 1) * W + x); }
+  for (let y = 0; y < H; y++) { seed(y * W); seed(y * W + W - 1); }
+  while (sp) {
+    const q = st[--sp], x = q % W, y = (q / W) | 0;
+    if (x > 0) seed(q - 1); if (x < W - 1) seed(q + 1); if (y > 0) seed(q - W); if (y < H - 1) seed(q + W);
+  }
+  // engorda 2px para levar junto o contorno preto do balão
+  const m = new Uint8Array(n);
+  for (let i = 0; i < n; i++) m[i] = out[i] ? 0 : 1;
+  const m2 = new Uint8Array(n), R2 = 2;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let v = 0;
+    for (let dy = -R2; dy <= R2 && !v; dy++) for (let dx = -R2; dx <= R2; dx++) {
+      const xx = x + dx, yy = y + dy;
+      if (xx >= 0 && yy >= 0 && xx < W && yy < H && m[yy * W + xx]) { v = 1; break; }
+    }
+    m2[y * W + x] = v;
+  }
+  const img = ctx.createImageData(W, H);
+  for (let i = 0; i < n; i++) { img.data[i * 4 + 3] = m2[i] ? 255 : 0; }
+  ctx.putImageData(img, 0, 0);
+  return c;
+}
+
+let popEl = null, popKey = "";
+function hidePop() {
+  if (!popEl) return;
+  const el = popEl; popEl = null; popKey = "";
+  el.style.transform = el.dataset.from;
+  el.style.opacity = "0";
+  setTimeout(() => el.remove(), 350);
+}
+function showPop(b, v, animate) {
+  const key = R.c.id + ":" + R.n + ":" + R.bi;
+  if (popEl && popKey === key && !animate) { placePop(popEl, b, v, false); return; }
+  hidePop();
+  const cw = R.cv.width, ch = R.cv.height;
+  const pad = Math.max(b.w * cw, b.h * ch) * 0.06 + 6;
+  const sx = Math.max(0, Math.round(b.x * cw - pad)), sy = Math.max(0, Math.round(b.y * ch - pad));
+  const sw = Math.min(cw - sx, Math.round(b.w * cw + pad * 2)), sh = Math.min(ch - sy, Math.round(b.h * ch + pad * 2));
+  if (sw < 4 || sh < 4) return;
+  const k = Math.min(1, 1600 / Math.max(sw, sh));
+  const el = document.createElement("canvas");
+  el.className = "pop";
+  el.width = Math.round(sw * k); el.height = Math.round(sh * k);
+  const ctx = el.getContext("2d");
+  ctx.drawImage(R.cv, sx, sy, sw, sh, 0, 0, el.width, el.height);
+  const mask = balloonMask(el);
+  if (mask) {
+    ctx.globalCompositeOperation = "destination-in";
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(mask, 0, 0, el.width, el.height);
+    ctx.globalCompositeOperation = "source-over";
+  } else {
+    // sem formato claro (legenda, caixa ou balão marcado à mão): cartão de cantos arredondados
+    const r = Math.min(el.width, el.height) * 0.12;
+    ctx.globalCompositeOperation = "destination-in";
+    ctx.beginPath(); ctx.roundRect(0, 0, el.width, el.height, r); ctx.fill();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.lineWidth = Math.max(3, el.width * 0.012); ctx.strokeStyle = "#fff";
+    ctx.beginPath(); ctx.roundRect(ctx.lineWidth / 2, ctx.lineWidth / 2, el.width - ctx.lineWidth, el.height - ctx.lineWidth, r); ctx.stroke();
+  }
+  el.dataset.src = JSON.stringify([sx, sy, sw, sh]);
+  stage.insertBefore(el, $("toast"));
+  popEl = el; popKey = key;
+  placePop(el, b, v, true);
+}
+function placePop(el, b, v, animate) {
+  const [sx, sy, sw, sh] = JSON.parse(el.dataset.src);
+  const vw = stage.clientWidth, vh = stage.clientHeight;
+  const left = v.tx + sx * v.s, top = v.ty + sy * v.s, w = sw * v.s, h = sh * v.s;
+  const topBar = R.ui ? 70 : 12, botBar = R.ui ? 140 : 12, m = 12;
+  const availH = vh - topBar - botBar;
+  const k = Math.max(1.2, Math.min((vw - m * 2) / w, availH * 0.75 / h, 2.6));
+  const tw = w * k, th = h * k;
+  const fit = (c, size, lo, hi) => size >= hi - lo ? (lo + hi) / 2 : Math.min(hi - size / 2, Math.max(lo + size / 2, c));
+  const cx = fit(left + w / 2, tw, m, vw - m), cy = fit(top + h / 2, th, topBar, vh - botBar);
+  Object.assign(el.style, { left: left + "px", top: top + "px", width: w + "px", height: h + "px" });
+  const from = "translate(0px,0px) scale(1)";
+  const to = `translate(${cx - (left + w / 2)}px,${cy - (top + h / 2)}px) scale(${k})`;
+  el.dataset.from = from;
+  if (animate) {
+    el.style.transition = "none"; el.style.transform = from; el.style.opacity = "0";
+    el.getBoundingClientRect();
+    el.style.transition = "";
+    requestAnimationFrame(() => { el.style.transform = to; el.style.opacity = "1"; });
+  } else { el.style.transition = "none"; el.style.transform = to; el.style.opacity = "1"; el.getBoundingClientRect(); el.style.transition = ""; }
+}
+function apply(animate = true) {
   if (!R.cv) return;
   const b = S.settings.mode === "balloon" && !R.edit && R.bi >= 0 ? R.boxes[R.bi] : null;
-  const v = b ? boxView(b) : fitView();
+  const v = b ? contextView(b) : fitView();
   R.view = v;
   pg.style.transform = `translate(${v.tx}px,${v.ty}px) scale(${v.s})`;
-  if (b) {
-    const cw = R.cv.width, ch = R.cv.height, pad = Math.max(b.w * cw, b.h * ch) * 0.06 + 6;
-    Object.assign(spot.style, { left: b.x * cw - pad + "px", top: b.y * ch - pad + "px", width: b.w * cw + pad * 2 + "px", height: b.h * ch + pad * 2 + "px", boxShadow: `0 0 0 30000px rgb(8 8 10/.74),0 0 0 ${6 / v.s}px var(--acc)` });
-    spot.hidden = false;
-  } else spot.hidden = true;
+  veil.classList.toggle("on", !!b);
+  if (b) showPop(b, v, animate); else hidePop();
   const bc = R.boxes.length;
-  $("rPg").textContent = `${R.n} / ${R.total}` + (S.settings.mode === "balloon" && bc ? ` · Balão ${Math.max(0, R.bi) + (R.bi >= 0 ? 1 : 0)}/${bc}` : "");
+  $("rPg").textContent = `${R.n} / ${R.total}` + (S.settings.mode === "balloon" && bc ? ` · Balão ${R.bi + 1}/${bc}` : "");
 }
 async function step(d) {
   if (!R.doc || R.edit) return;
@@ -622,7 +771,7 @@ stage.addEventListener("pointerup", async e => {
   const fx = (e.clientX - stage.getBoundingClientRect().left) / stage.clientWidth;
   if (fx < 0.33) step(rtl ? 1 : -1);
   else if (fx > 0.67) step(rtl ? -1 : 1);
-  else { R.ui = !R.ui; $("rd").classList.toggle("hide", !R.ui); setTimeout(apply, 260); }
+  else { R.ui = !R.ui; $("rd").classList.toggle("hide", !R.ui); setTimeout(() => apply(false), 260); }
 });
 stage.addEventListener("pointercancel", () => { ptr = null; });
 addEventListener("keydown", e => {
@@ -631,7 +780,7 @@ addEventListener("keydown", e => {
   else if (e.key === "ArrowLeft") step(S.settings.dir === "rtl" ? 1 : -1);
   else if (e.key === "Escape") closeReader();
 });
-new ResizeObserver(() => { if (R.cv) apply(); }).observe(stage);
+new ResizeObserver(() => { if (R.cv) apply(false); }).observe(stage);
 
 $("rBack").onclick = closeReader;
 $("rPrev").onclick = () => step(-1);

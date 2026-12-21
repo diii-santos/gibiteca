@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Gibiteca</title>
-<meta name="claude:search" content="Gibiteca is a comic book library and PDF reader. People add comics from their device or their own Google Drive folder, browse covers grouped by series, and read page by page or balloon by balloon, with the view zooming onto each speech bubble in reading order. Dark reading app look, similar to a guided-view comic reader.">
+<meta name="claude:search" content="Gibiteca is a comic book library and PDF reader. People add comics from their device or their own Google Drive folder, browse covers grouped by series, and read page by page or balloon by balloon, with each speech bubble popping out, enlarged and cut to its shape, over the dimmed page in reading order. Dark reading app look, similar to a guided-view comic reader.">
 <meta name="theme-color" content="#111015">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon-192.png">
@@ -116,7 +116,9 @@ h2 small{font-size:13px;font-weight:600;color:var(--mute)}
 .rtop{grid-row:1;grid-column:1;align-self:start}.rbot{grid-row:3;grid-column:1;align-self:end}
 .pg{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform;transition:transform .5s cubic-bezier(.2,.8,.2,1)}
 .pg canvas{display:block;width:100%;height:100%;background:#fff}
-.spot{position:absolute;border-radius:16%;box-shadow:0 0 0 30000px rgb(8 8 10/.74),0 0 0 6px var(--acc);transition:all .45s cubic-bezier(.2,.8,.2,1);pointer-events:none}
+.veil{position:absolute;inset:0;background:radial-gradient(circle at 50% 45%,rgb(6 6 8/.35),rgb(6 6 8/.7));opacity:0;transition:opacity .35s;pointer-events:none}
+.veil.on{opacity:1}
+.pop{position:absolute;transform-origin:center;pointer-events:none;will-change:transform,opacity;filter:drop-shadow(0 16px 24px rgb(0 0 0/.65)) drop-shadow(0 0 1.5px rgb(0 0 0/.8));transition:transform .55s cubic-bezier(.34,1.45,.5,1),opacity .2s}
 .ed{position:absolute;inset:0}
 .ed div{position:absolute;border:4px solid var(--acc);background:rgb(255 90 78/.14);border-radius:10px}
 .ed div span{position:absolute;left:-4px;top:-4px;background:var(--acc);color:#fff;font:800 28px/1 Archivo,sans-serif;padding:4px 10px;border-radius:8px 0 8px 0}
@@ -129,7 +131,8 @@ h2 small{font-size:13px;font-weight:600;color:var(--mute)}
 </style>
 <div class="rd" id="rd" hidden>
   <div class="stage" id="stage">
-    <div class="pg" id="pg"><canvas id="cv"></canvas><div class="spot" id="spot" hidden></div><div class="ed" id="ed" hidden></div></div>
+    <div class="pg" id="pg"><canvas id="cv"></canvas><div class="ed" id="ed" hidden></div></div>
+    <div class="veil" id="veil"></div>
     <div class="toast" id="toast" hidden></div>
   </div>
   <div class="rtop">
