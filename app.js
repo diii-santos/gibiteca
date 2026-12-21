@@ -684,6 +684,10 @@ function detectBalloons(img) {
     // vários balões grudados: agrupa as letras em blocos de texto; cada bloco vira um balão
     for (const bx of splitText(c, bw, bh)) out.push(bx);
   }
+  // legendas e textos soltos na arte (caixas de narração coloridas, títulos, créditos):
+  // procura linhas de letras alinhadas fora dos balões já achados
+  for (const t of textBlocks(lum, W, H, out, false)) out.push(t);
+  for (const t of textBlocks(lum, W, H, out, true)) out.push(t);
   // junta caixas que se sobrepõem bastante e remove as contidas
   let merged = true;
   while (merged) {
@@ -700,6 +704,91 @@ function detectBalloons(img) {
   }
   return out;
 }
+function textBlocks(lum, W, H, have, inv) {
+  const n = W * H, dk = new Uint8Array(n);
+  for (let i = 0; i < n; i++) dk[i] = (inv ? lum[i] > 175 : lum[i] < 110) ? 1 : 0;
+  const inHave = (x, y) => have.some(b => x >= b.x * W && x <= (b.x + b.w) * W && y >= b.y * H && y <= (b.y + b.h) * H);
+  const seen = new Uint8Array(n), st = new Int32Array(n), gl = [];
+  const maxH = Math.max(30, H * 0.035);
+  for (let p0 = 0; p0 < n; p0++) {
+    if (!dk[p0] || seen[p0]) continue;
+    let sp = 0, x0 = W, y0 = H, x1 = 0, y1 = 0, a = 0;
+    st[sp++] = p0; seen[p0] = 1;
+    while (sp) {
+      const q = st[--sp], x = q % W, y = (q / W) | 0;
+      a++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x > 0 && dk[q - 1] && !seen[q - 1]) { seen[q - 1] = 1; st[sp++] = q - 1; }
+      if (x < W - 1 && dk[q + 1] && !seen[q + 1]) { seen[q + 1] = 1; st[sp++] = q + 1; }
+      if (y > 0 && dk[q - W] && !seen[q - W]) { seen[q - W] = 1; st[sp++] = q - W; }
+      if (y < H - 1 && dk[q + W] && !seen[q + W]) { seen[q + W] = 1; st[sp++] = q + W; }
+    }
+    const h = y1 - y0 + 1, w = x1 - x0 + 1, f = a / (w * h);
+    if (h < 4 || h > maxH || w > h * 8 || a < 6 || f < 0.12 || f > 0.9) continue;
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    if (inHave(cx, cy)) continue;
+    gl.push({ x0, y0, x1, y1, h, cy, p: gl.length });
+  }
+  // linhas: letras de altura parecida, na mesma altura e próximas
+  const par = gl.map((_, i) => i), find = i => { while (par[i] !== i) i = par[i] = par[par[i]]; return i; };
+  const byY = [...gl].sort((a, b) => a.cy - b.cy);
+  for (let i = 0; i < byY.length; i++) {
+    const a = byY[i];
+    for (let j = i + 1; j < byY.length; j++) {
+      const b = byY[j];
+      if (b.cy - a.cy > Math.min(a.h, b.h) * 0.5) break;
+      const r = a.h / b.h;
+      if (r > 1.8 || r < 1 / 1.8) continue;
+      const gap = b.x0 > a.x1 ? b.x0 - a.x1 : a.x0 > b.x1 ? a.x0 - b.x1 : 0;
+      if (gap <= Math.max(a.h, b.h) * 1.2) par[find(a.p)] = find(b.p);
+    }
+  }
+  const lines = new Map();
+  for (const g of gl) { const r = find(g.p); (lines.get(r) || lines.set(r, []).get(r)).push(g); }
+  const L = [];
+  for (const arr of lines.values()) {
+    if (arr.length < 3) continue;
+    const x0 = Math.min(...arr.map(g => g.x0)), x1 = Math.max(...arr.map(g => g.x1)), y0 = Math.min(...arr.map(g => g.y0)), y1 = Math.max(...arr.map(g => g.y1));
+    const hs = arr.map(g => g.h).sort((p, q) => p - q), mh = hs[hs.length >> 1];
+    if (x1 - x0 < mh * 4) continue;
+    const mean = hs.reduce((p, q) => p + q, 0) / hs.length, sd = Math.sqrt(hs.reduce((p, q) => p + (q - mean) ** 2, 0) / hs.length);
+    if (sd / mean > 0.5) continue;
+    L.push({ x0, y0, x1, y1, mh, n: arr.length, k: L.length });
+  }
+  // blocos: linhas empilhadas com pouco espaço entre elas
+  const pb = L.map((_, i) => i), fb = i => { while (pb[i] !== i) i = pb[i] = pb[pb[i]]; return i; };
+  for (let i = 0; i < L.length; i++) for (let j = i + 1; j < L.length; j++) {
+    const a = L[i], b = L[j], mh = Math.max(a.mh, b.mh);
+    const vg = b.y0 > a.y1 ? b.y0 - a.y1 : a.y0 > b.y1 ? a.y0 - b.y1 : 0;
+    const hg = b.x0 > a.x1 ? b.x0 - a.x1 : a.x0 > b.x1 ? a.x0 - b.x1 : 0;
+    const r = a.mh / b.mh;
+    if (vg <= mh * 1.3 && hg <= mh * 1.5 && r < 1.7 && r > 1 / 1.7) pb[fb(i)] = fb(j);
+  }
+  const groups = new Map();
+  for (const l of L) { const r = fb(l.k); (groups.get(r) || groups.set(r, []).get(r)).push(l); }
+  const res = [];
+  for (const arr of groups.values()) {
+    const glyphs = arr.reduce((p, l) => p + l.n, 0);
+    if (arr.length < 2 && glyphs < 8) continue;
+    const mh = Math.max(...arr.map(l => l.mh)), pad = Math.round(mh * 0.6);
+    const x0 = Math.max(0, Math.min(...arr.map(l => l.x0)) - pad), x1 = Math.min(W - 1, Math.max(...arr.map(l => l.x1)) + pad);
+    const y0 = Math.max(0, Math.min(...arr.map(l => l.y0)) - pad), y1 = Math.min(H - 1, Math.max(...arr.map(l => l.y1)) + pad);
+    // o fundo atrás das letras precisa ser liso (caixa de legenda, céu, mar), não hachura de desenho
+    let light = 0, tot = 0, ink = 0, sum = 0, sq = 0, bg = 0;
+    for (let y = y0; y <= y1; y += 2) for (let x = x0; x <= x1; x += 2) {
+      const q = y * W + x; tot++;
+      if (dk[q]) { ink++; continue; }
+      const v = lum[q]; bg++; sum += v; sq += v * v; if (v > 140) light++;
+    }
+    if (!tot || !bg) continue;
+    const mean = sum / bg, sd = Math.sqrt(Math.max(0, sq / bg - mean * mean)), ir = ink / tot;
+    if (ir < 0.04 || ir > 0.45) continue;
+    if (!(sd < 42 || (!inv && light / bg > 0.6))) continue;
+    if ((x1 - x0) * (y1 - y0) > n * 0.12) continue;
+    res.push({ x: x0 / W, y: y0 / H, w: (x1 - x0 + 1) / W, h: (y1 - y0 + 1) / H, cap: 1 });
+  }
+  return res;
+}
 function readingOrder(boxes, rtl) {
   const b = [...boxes].sort((p, q) => p.y - q.y);
   const rows = [];
@@ -711,7 +800,7 @@ function readingOrder(boxes, rtl) {
   return rows.flatMap(r => r.items.sort((p, q) => rtl ? (q.x + q.w) - (p.x + p.w) : p.x - q.x));
 }
 function detectOnCanvas(cv) {
-  const W = 900, H = Math.round(cv.height * W / cv.width);
+  const W = cv.width > cv.height ? 1600 : 900, H = Math.round(cv.height * W / cv.width);
   const c = document.createElement("canvas"); c.width = W; c.height = H;
   const ctx = c.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(cv, 0, 0, W, H);
@@ -1024,7 +1113,7 @@ function placePop(el, b, v, animate) {
   const left = v.tx + sx * v.s, top = v.ty + sy * v.s, w = sw * v.s, h = sh * v.s;
   const topBar = R.ui ? 70 : 12, botBar = R.ui ? 140 : 12, m = 12;
   const availH = vh - topBar - botBar;
-  const k = Math.max(1.2, Math.min((vw - m * 2) / w, availH * 0.75 / h, 2.6));
+  const k = Math.max(1.2, Math.min((vw - m * 2) / w, availH * 0.75 / h, Math.max(2.6, vw * 0.8 / w)));
   const tw = w * k, th = h * k;
   const fit = (c, size, lo, hi) => size >= hi - lo ? (lo + hi) / 2 : Math.min(hi - size / 2, Math.max(lo + size / 2, c));
   const cx = fit(left + w / 2, tw, m, vw - m), cy = fit(top + h / 2, th, topBar, vh - botBar);
