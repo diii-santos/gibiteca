@@ -63,8 +63,9 @@ async function clearStore(store) {
 
 /* ---------- estado ---------- */
 const S = {
-  settings: { dir: "ltr", mode: "balloon", autoCovers: true, ai: false, folderId: "", folderName: "", auto: false, wpm: 220 },
-  drive: [], local: [], covers: {}, progress: {},
+  settings: { dir: "ltr", mode: "balloon", autoCovers: true, ai: false, folderId: "", folderName: "", auto: false, wpm: 220, dup: true, vib: true },
+  drive: [], local: [], covers: {}, progress: {}, favs: {},
+  stats: { pages: 0, seen: {}, finished: {}, balloons: 0, autoBalloons: 0, days: {}, finDays: {}, night: 0, early: 0, unlocked: {} },
   filter: "Todas", q: ""
 };
 const allComics = () => [...S.drive, ...S.local];
@@ -286,42 +287,200 @@ function saveProgress() { clearTimeout(progT); progT = setTimeout(() => put("kv"
 function saveSettings() { return put("kv", "settings", S.settings); }
 
 /* ---------- biblioteca ---------- */
-function coverHTML(c) {
+const issueNo = c => { const m = c.title.match(/#\s*(\d+)/) || c.title.match(/(\d+)\s*$/); return m ? String(+m[1]).padStart(2, "0") : ""; };
+const isRead = c => !!S.stats.finished[c.id];
+const isReading = c => { const p = S.progress[c.id]; return !isRead(c) && p?.page > 1; };
+function seriesList(c) { return allComics().filter(x => x.series === c.series).sort((a, b) => natCmp(a.title, b.title)); }
+function nextInSeries(c) { const l = seriesList(c), i = l.findIndex(x => x.id === c.id); return i >= 0 ? l[i + 1] || null : null; }
+function coverHTML(c, small) {
   const p = S.progress[c.id];
-  const pct = p?.total ? Math.round(((p.page || 1) / p.total) * 100) : 0;
-  const h = hue(c.series || c.title);
-  const img = S.covers[c.id] ? `<img alt="" src="${esc(S.covers[c.id])}" loading="lazy">` : `<div class="ph" style="--c1:hsl(${h} 70% 42%);--c2:hsl(${(h + 40) % 360} 60% 22%)">${esc(c.title)}</div>`;
-  return `<div class="cov">${img}${c.src === "local" ? '<span class="tag">No Aparelho</span>' : ""}${pct ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ""}</div>`;
+  const pct = isRead(c) ? 100 : p?.total ? Math.round(((p.page || 1) / p.total) * 100) : 0;
+  const h = hue(c.series || c.title), no = issueNo(c);
+  const img = S.covers[c.id] ? `<img alt="" src="${esc(S.covers[c.id])}" loading="lazy">` : `<div class="ph" style="--c1:hsl(${h} 80% 48%);--c2:hsl(${(h + 50) % 360} 70% 30%)">${esc(c.title)}</div>`;
+  return `<div class="cov">${img}${!small && no ? `<span class="burst no">Nº ${esc(no)}</span>` : ""}${S.favs[c.id] ? '<span class="fav" aria-label="Favorita">★</span>' : ""}${!small && c.src === "local" ? '<span class="dev">No Aparelho</span>' : ""}${!small && isRead(c) ? '<span class="stamp">Lida!</span>' : ""}${pct && !isRead(c) ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ""}</div>`;
 }
-function cardHTML(c) {
+function cardHTML(c, act) {
   const p = S.progress[c.id];
-  const sub = p?.page && p?.total ? `Pág. ${p.page} De ${p.total}` : "";
-  return `<button class="card" data-id="${esc(c.id)}">${coverHTML(c)}<div class="ttl">${esc(c.title)}</div><div class="sub">${esc(sub)}</div></button>`;
+  const sub = isRead(c) ? "Lida" : p?.page > 1 && p?.total ? `Pág. ${p.page} De ${p.total}` : p?.total ? `${p.total} Páginas` : "";
+  return `<button class="card" data-id="${esc(c.id)}" data-act="${act || "det"}">${coverHTML(c)}<div class="ttl">${esc(c.title)}</div><div class="sub">${esc(sub)}</div></button>`;
 }
 function renderCard(c) {
-  document.querySelectorAll(`.card[data-id="${CSS.escape(c.id)}"] .cov`).forEach(el => { el.outerHTML = coverHTML(c); });
+  document.querySelectorAll(`.card[data-id="${CSS.escape(c.id)}"] .cov`).forEach(el => { el.outerHTML = coverHTML(c, !!el.closest(".mini")); });
 }
+const FIXED = ["Todas", "Lendo", "Favoritas", "Não Lidas", "Lidas"];
 function render() {
   const all = allComics();
   $("empty").hidden = all.length > 0;
   $("lib").hidden = all.length === 0;
   const series = [...new Set(all.map(c => c.series))].sort(natCmp);
-  const chips = ["Todas", "Lendo", ...series];
+  const chips = [...FIXED, ...series.filter(x => !FIXED.includes(x))];
   if (!chips.includes(S.filter)) S.filter = "Todas";
   $("chips").innerHTML = all.length ? chips.map(s => `<button class="chip" aria-pressed="${s === S.filter}" data-s="${esc(s)}">${esc(s)}</button>`).join("") : "";
   const q = S.q.toLowerCase();
   let list = all.filter(c => !q || c.title.toLowerCase().includes(q) || c.series.toLowerCase().includes(q));
-  const reading = list.filter(c => { const p = S.progress[c.id]; return p?.page > 1 && p.page < (p.total || 1e9); }).sort((a, b) => (S.progress[b.id].t || 0) - (S.progress[a.id].t || 0));
-  if (S.filter === "Lendo") list = reading;
-  else if (S.filter !== "Todas") list = list.filter(c => c.series === S.filter);
-  $("cont").innerHTML = S.filter === "Todas" && reading.length && !q ? `<h2>Continue De Onde Parou</h2><div class="row">${reading.slice(0, 12).map(cardHTML).join("")}</div>` : "";
+  const reading = list.filter(isReading).sort((a, b) => (S.progress[b.id].t || 0) - (S.progress[a.id].t || 0));
+  const f = S.filter;
+  if (f === "Lendo") list = reading;
+  else if (f === "Favoritas") list = list.filter(c => S.favs[c.id]);
+  else if (f === "Lidas") list = list.filter(isRead);
+  else if (f === "Não Lidas") list = list.filter(c => !isRead(c));
+  else if (f !== "Todas") list = list.filter(c => c.series === f);
+  $("cont").innerHTML = f === "Todas" && reading.length && !q ? `<div class="cap red">Continue De Onde Parou</div><div class="row">${reading.slice(0, 12).map(c => cardHTML(c, "read")).join("")}</div>` : "";
   const groups = {};
   for (const c of list) (groups[c.series] ||= []).push(c);
-  $("groups").innerHTML = Object.keys(groups).sort(natCmp).map(s => {
-    const items = groups[s].sort((a, b) => natCmp(a.title, b.title));
-    return `<h2>${esc(s)} <small>${items.length} ${items.length > 1 ? "Edições" : "Edição"}</small></h2><div class="grid">${items.map(cardHTML).join("")}</div>`;
-  }).join("") || (all.length ? `<p class="sub">Nada Encontrado.</p>` : "");
+  $("groups").innerHTML = Object.keys(groups).sort(natCmp).map(sr => {
+    const items = groups[sr].sort((a, b) => natCmp(a.title, b.title));
+    const done = items.filter(isRead).length;
+    return `<div class="cap">${esc(sr)} <small>${done ? `${done} De ${items.length} Lidas` : `${items.length} ${items.length > 1 ? "Edições" : "Edição"}`}</small></div><div class="shelf">${items.map(c => cardHTML(c)).join("")}</div>`;
+  }).join("") || (all.length ? `<p class="sub" style="margin-top:24px">Nada Encontrado Por Aqui.</p>` : "");
+  renderLevel();
 }
+
+/* ---------- tela de detalhes ---------- */
+let detId = null;
+function openDetail(id) {
+  const c = allComics().find(x => x.id === id);
+  if (!c) return;
+  detId = id;
+  const p = S.progress[c.id], read = isRead(c);
+  $("dH").textContent = issueNo(c) ? `Edição Nº ${issueNo(c)}` : "Detalhes";
+  $("dCov").innerHTML = coverHTML(c);
+  $("dSer").textContent = c.series;
+  $("dTit").textContent = c.title;
+  const total = p?.total || 0, page = p?.page || 0;
+  $("dMeta").textContent = [total ? `${total} Páginas` : "", read ? "Lida" : page > 1 ? `Parou Na Pág. ${page}` : "Não Lida", c.src === "local" ? "No Aparelho" : "No Drive"].filter(Boolean).join(" · ");
+  $("dBar").style.width = (read ? 100 : total ? Math.round(page / total * 100) : 0) + "%";
+  $("dRead").textContent = read ? "Ler De Novo" : page > 1 ? `Continuar Da Pág. ${page}` : "Começar A Ler";
+  $("dStart").hidden = !(page > 1 && !read);
+  $("dFav").textContent = S.favs[c.id] ? "★ Favorita" : "☆ Favoritar";
+  $("dFav").classList.toggle("yel", !!S.favs[c.id]);
+  $("dDone").textContent = read ? "Marcar Como Não Lida" : "Marcar Como Lida";
+  const others = seriesList(c);
+  $("dMore").hidden = others.length < 2;
+  $("dMoreT").textContent = `Edições De ${c.series}`;
+  $("dMini").innerHTML = others.map(x => `<button class="card" data-id="${esc(x.id)}" data-act="det" aria-current="${x.id === c.id}">${coverHTML(x, true)}<div class="ttl">${esc(issueNo(x) ? "Nº " + issueNo(x) : x.title)}</div></button>`).join("");
+  if (!$("det").open) $("det").showModal();
+  $("dMini").querySelector('[aria-current="true"]')?.scrollIntoView({ inline: "center", block: "nearest" });
+}
+$("dClose").onclick = () => $("det").close();
+$("dRead").onclick = () => {
+  const c = allComics().find(x => x.id === detId); if (!c) return;
+  if (isRead(c)) S.progress[c.id] = { ...(S.progress[c.id] || {}), page: 1, t: Date.now() };
+  $("det").close(); openComic(c.id);
+};
+$("dStart").onclick = () => { S.progress[detId] = { ...(S.progress[detId] || {}), page: 1, t: Date.now() }; $("det").close(); openComic(detId); };
+$("dFav").onclick = () => {
+  if (S.favs[detId]) delete S.favs[detId]; else { S.favs[detId] = Date.now(); }
+  put("kv", "favs", S.favs); checkAch(); openDetail(detId); render();
+};
+$("dDone").onclick = () => {
+  const c = allComics().find(x => x.id === detId); if (!c) return;
+  if (isRead(c)) { delete S.stats.finished[c.id]; S.progress[c.id] = { ...(S.progress[c.id] || {}), page: 1 }; }
+  else { S.stats.finished[c.id] = today(); const p = S.progress[c.id] || {}; S.progress[c.id] = { ...p, page: p.total || p.page || 1 }; }
+  saveStats(); saveProgress(); checkAch(); openDetail(detId); render();
+};
+$("dMini").onclick = e => { const b = e.target.closest(".card"); if (b) openDetail(b.dataset.id); };
+
+/* ---------- nível e conquistas ---------- */
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+let statT = 0;
+function saveStats() { clearTimeout(statT); statT = setTimeout(() => put("kv", "stats", S.stats), 500); }
+function streak() {
+  const has = d => (S.stats.days[d] || 0) > 0;
+  const fmt = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const d = new Date();
+  if (!has(fmt(d))) d.setDate(d.getDate() - 1);
+  let n = 0;
+  while (has(fmt(d))) { n++; d.setDate(d.getDate() - 1); }
+  return n;
+}
+const finishedCount = () => Object.keys(S.stats.finished).length;
+const ACH = [
+  { k: "pag1", t: "Primeira Página", d: "Abriu a banca e começou a ler.", b: "1ª", ok: s => s.pages >= 1 },
+  { k: "ed1", t: "Primeira Edição Concluída", d: "Leu uma revista até o fim.", b: "Nº1", ok: () => finishedCount() >= 1 },
+  { k: "ed10", t: "Rato De Banca", d: "Concluiu 10 edições.", b: "10", ok: () => finishedCount() >= 10 },
+  { k: "ed50", t: "Colecionador", d: "Concluiu 50 edições.", b: "50", ok: () => finishedCount() >= 50 },
+  { k: "mara", t: "Maratonista", d: "Concluiu 5 edições num mesmo dia.", b: "5X", ok: s => Object.values(s.finDays).some(v => v >= 5) },
+  { k: "serie", t: "Série Completa", d: "Leu todas as edições de uma série.", b: "S!", ok: () => { const g = {}; for (const c of allComics()) (g[c.series] ||= []).push(c); return Object.values(g).some(l => l.length >= 2 && l.every(isRead)); } },
+  { k: "seq3", t: "Três Dias Seguidos", d: "Leu em 3 dias seguidos.", b: "3D", ok: () => streak() >= 3 },
+  { k: "seq7", t: "Semana Nerd", d: "Leu em 7 dias seguidos.", b: "7D", ok: () => streak() >= 7 },
+  { k: "mil", t: "Mil Páginas", d: "Leu 1.000 páginas.", b: "1K", ok: s => s.pages >= 1000 },
+  { k: "bal", t: "Balão A Balão", d: "Leu 500 balões ressaltados.", b: "500", ok: s => s.balloons >= 500 },
+  { k: "auto", t: "Piloto Automático", d: "Leu 100 balões no modo automático.", b: "AUTO", ok: s => s.autoBalloons >= 100 },
+  { k: "fav", t: "Fã Número 1", d: "Favoritou 5 revistas.", b: "★5", ok: () => Object.keys(S.favs).length >= 5 },
+  { k: "coruja", t: "Coruja Da Madrugada", d: "Leu entre meia-noite e 4h.", b: "0H", ok: s => s.night > 0 },
+  { k: "cedo", t: "Madrugador", d: "Leu entre 5h e 7h da manhã.", b: "5H", ok: s => s.early > 0 }
+];
+const TITLES = ["Leitor Novato", "Frequentador Da Banca", "Caçador De Edições", "Colecionador De Gibis", "Guardião Da Estante", "Mestre Dos Quadrinhos", "Lenda Da Banca"];
+function xp() { return S.stats.pages * 2 + finishedCount() * 25 + Object.keys(S.stats.unlocked).length * 15 + Math.floor(S.stats.balloons / 5); }
+function level() {
+  let x = xp(), n = 1, need = 60;
+  while (x >= need) { x -= need; n++; need = 60 + (n - 1) * 40; }
+  return { n, cur: x, need, title: TITLES[Math.min(n - 1, TITLES.length - 1)] };
+}
+function renderLevel() {
+  const L = level();
+  $("lvN").textContent = L.n;
+  $("lvT").textContent = `Nível ${L.n}`;
+  $("lvB").style.width = Math.round(L.cur / L.need * 100) + "%";
+}
+function boom(word, sub) {
+  const el = $("boom");
+  el.innerHTML = `<div><div class="burst">${esc(word)}</div>${sub ? `<p>${esc(sub)}</p>` : ""}</div>`;
+  el.hidden = false;
+  clearTimeout(boom.t); boom.t = setTimeout(() => { el.hidden = true; }, 2800);
+}
+const WORDS = ["KA-POW!", "BAM!", "ZAP!", "WHAM!", "BOOM!", "KRAK!"];
+function checkAch() {
+  const before = level().n;
+  const fresh = ACH.filter(a => !S.stats.unlocked[a.k] && a.ok(S.stats));
+  for (const a of fresh) S.stats.unlocked[a.k] = Date.now();
+  if (fresh.length) {
+    saveStats();
+    const a = fresh[0];
+    boom(WORDS[Object.keys(S.stats.unlocked).length % WORDS.length], `Conquista Desbloqueada: ${a.t}`);
+  }
+  const L = level();
+  if (L.n > before && !fresh.length) boom("LEVEL UP!", `Nível ${L.n} · ${L.title}`);
+  else if (L.n > (checkAch.last || L.n) && fresh.length) setTimeout(() => boom("LEVEL UP!", `Nível ${L.n} · ${L.title}`), 3000);
+  checkAch.last = L.n;
+  renderLevel();
+}
+function markPage(c, n, total) {
+  const st = S.stats;
+  let seen = st.seen[c.id] || "";
+  if (seen.length < total) seen = seen.padEnd(total, "0");
+  if (seen[n - 1] !== "1") {
+    seen = seen.slice(0, n - 1) + "1" + seen.slice(n);
+    st.seen[c.id] = seen;
+    st.pages++;
+    const d = today(); st.days[d] = (st.days[d] || 0) + 1;
+    const h = new Date().getHours();
+    if (h < 4) st.night++; else if (h >= 5 && h < 7) st.early++;
+  }
+  if (n >= total && !st.finished[c.id]) {
+    st.finished[c.id] = today();
+    st.finDays[today()] = (st.finDays[today()] || 0) + 1;
+  }
+  saveStats();
+  checkAch();
+}
+function openProfile() {
+  const L = level(), st = S.stats;
+  $("pLvl").innerHTML = `<span>${L.n}<small>Nível</small></span>`;
+  $("pTit").textContent = L.title;
+  $("pXp").textContent = `${L.cur} De ${L.need} XP Para O Nível ${L.n + 1} · ${xp()} XP No Total`;
+  $("pBar").style.width = Math.round(L.cur / L.need * 100) + "%";
+  const tiles = [["Páginas Lidas", st.pages], ["Edições Concluídas", finishedCount()], ["Dias Seguidos", streak()], ["Balões Ressaltados", st.balloons]];
+  $("pStats").innerHTML = tiles.map(([t, v]) => `<div class="stat"><b>${Number(v).toLocaleString("pt-BR")}</b><span>${t}</span></div>`).join("");
+  const got = ACH.filter(a => st.unlocked[a.k]).length;
+  $("pAchN").textContent = `${got} De ${ACH.length}`;
+  $("pAch").innerHTML = ACH.map(a => `<div class="ac ${st.unlocked[a.k] ? "" : "off"}"><div class="burst">${esc(a.b)}</div><b>${esc(a.t)}</b><small>${esc(a.d)}</small></div>`).join("");
+  $("prof").showModal();
+  $("profH").focus(); $("prof").scrollTop = 0;
+}
+$("bProf").onclick = openProfile;
+$("pClose").onclick = () => $("prof").close();
 
 /* ---------- adicionar do aparelho ---------- */
 async function addLocal(files) {
@@ -337,6 +496,7 @@ async function addLocal(files) {
   }
   await put("kv", "localList", S.local);
   status(n ? `${n} ${n > 1 ? "Revistas Adicionadas" : "Revista Adicionada"}` : "");
+  if (n) boom("BAM!", `${n} ${n > 1 ? "Revistas Novas" : "Revista Nova"} Na Banca`);
   render();
   coverQueue();
 }
@@ -583,7 +743,9 @@ function toast(t, ms) {
 async function openComic(id) {
   const c = allComics().find(x => x.id === id);
   if (!c) return;
-  R.c = c; R.pre.clear(); R.edit = false;
+  R.c = c; R.pre.clear(); R.edit = false; R.free = null;
+  $("fim").hidden = true;
+  if (S.stats.finished[c.id] && (S.progress[c.id]?.page || 1) >= (S.progress[c.id]?.total || 1)) S.progress[c.id] = { ...S.progress[c.id], page: 1 };
   $("rd").hidden = false; $("rTitle").textContent = c.title;
   document.body.style.overflow = "hidden";
   pg.hidden = true;
@@ -602,16 +764,36 @@ async function openComic(id) {
 }
 function closeReader() {
   stopAuto();
+  $("fim").hidden = true;
   if (popEl) { popEl.remove(); popEl = null; popKey = ""; }
   veil.classList.remove("on");
   $("rd").hidden = true; document.body.style.overflow = "";
-  R.c = null; R.doc = null; render();
+  R.c = null; R.doc = null; R.cv = null; render();
 }
 function targetWidth() { return Math.min(2600, Math.round(stage.clientWidth * (window.devicePixelRatio || 1) * 2.2)); }
-async function getRendered(n) {
-  if (!R.pre.has(n)) R.pre.set(n, renderPage(R.doc, n, targetWidth()));
-  const p = R.pre.get(n);
-  for (const k of R.pre.keys()) if (Math.abs(k - n) > 2) R.pre.delete(k);
+function spreadOn() { return !!S.settings.dup && S.settings.mode !== "balloon" && stage.clientWidth > stage.clientHeight * 1.15; }
+async function isWide(n) { try { const v = (await R.doc.getPage(n)).getViewport({ scale: 1 }); return v.width > v.height; } catch { return false; } }
+function pairStart(n) { return !spreadOn() || n <= 1 ? n : (n % 2 === 0 ? n : n - 1); }
+async function renderSpread(n) {
+  const tw = targetWidth();
+  const a = await renderPage(R.doc, n, Math.round(tw / 2));
+  if (n <= 1 || n + 1 > R.total || a.width > a.height) return { cv: a, n2: null };
+  const b = await renderPage(R.doc, n + 1, Math.round(tw / 2));
+  if (b.width > b.height) return { cv: a, n2: null };
+  const H = a.height, bw = Math.round(b.width * H / b.height);
+  const c = document.createElement("canvas"); c.width = a.width + bw; c.height = H;
+  const x = c.getContext("2d");
+  const rtl = S.settings.dir === "rtl";
+  x.drawImage(rtl ? b : a, 0, 0, rtl ? bw : a.width, H);
+  x.drawImage(rtl ? a : b, rtl ? bw : a.width, 0, rtl ? a.width : bw, H);
+  x.fillStyle = "rgb(0 0 0/.18)"; x.fillRect((rtl ? bw : a.width) - 2, 0, 4, H); // dobra do meio
+  return { cv: c, n2: n + 1 };
+}
+async function getRendered(n, spread) {
+  const key = spread ? n + 0.5 : n;
+  if (!R.pre.has(key)) R.pre.set(key, spread ? renderSpread(n) : renderPage(R.doc, n, targetWidth()).then(cv => ({ cv, n2: null })));
+  const p = R.pre.get(key);
+  for (const k of R.pre.keys()) if (Math.abs(k - n) > 3) R.pre.delete(k);
   return p;
 }
 async function boxesFor(n, cv) {
@@ -619,21 +801,26 @@ async function boxesFor(n, cv) {
   const saved = await get("balloons", key);
   if (saved) return saved;
   let b = null;
+  if (n === 1) return [];   // a capa quase nunca tem diálogos
   if (S.settings.ai && IN_CLAUDE) { try { b = await detectAI(cv); } catch { b = null; } }
   if (!b) b = readingOrder(detectOnCanvas(cv), S.settings.dir === "rtl");
   if (b.length && b[0].ai) await put("balloons", key, b);
   return b;
 }
-async function goPage(n, at) {
+async function goPage(n, at, dir, exact) {
   const my = ++R.busy;
-  const cv = await getRendered(n);
+  const sp = spreadOn();
+  if (sp && !exact) n = pairStart(n);
+  const r = await getRendered(n, sp);
   if (my !== R.busy) return;
-  R.n = n;
+  const cv = r.cv;
+  R.n = n; R.n2 = r.n2; R.spread = sp; R.free = null;
+  $("fim").hidden = true;
   const old = $("cv");
-  cv.id = "cv"; old.replaceWith(cv);
+  if (cv !== old) { cv.id = "cv"; old.replaceWith(cv); }
   R.cv = cv;
   pg.style.width = cv.width + "px"; pg.style.height = cv.height + "px";
-  R.boxes = await boxesFor(n, cv);
+  R.boxes = sp ? [] : await boxesFor(n, cv);
   if (my !== R.busy) return;
   if (popEl) { popEl.remove(); popEl = null; popKey = ""; }
   R.bi = at === "end" && R.boxes.length && S.settings.mode === "balloon" ? R.boxes.length - 1 : -1;
@@ -641,13 +828,20 @@ async function goPage(n, at) {
   apply();
   pg.getBoundingClientRect();
   pg.style.transition = "";
-  $("rPg").textContent = `${n} / ${R.total}`;
+  if (dir && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    const v = dir * (S.settings.dir === "rtl" ? -1 : 1);
+    cv.animate([{ transform: `translateX(${v * 24}%) rotateY(${-v * 32}deg)`, opacity: 0.1, filter: "brightness(.6)" }, { transform: "none", opacity: 1, filter: "none" }], { duration: 360, easing: "cubic-bezier(.2,.8,.2,1)" });
+  }
   $("rRange").value = n;
-  S.progress[R.c.id] = { page: n, total: R.total, t: Date.now() };
+  const last = R.n2 || n;
+  S.progress[R.c.id] = { page: last, total: R.total, t: Date.now() };
   saveProgress();
-  if (n < R.total) getRendered(n + 1);
+  markPage(R.c, n, R.total);
+  if (R.n2) markPage(R.c, R.n2, R.total);
+  if (last < R.total) getRendered(sp ? last + 1 : n + 1, sp);
   if (R.edit) drawEdit();
 }
+function pageLabel() { return (R.n2 ? `${R.n}–${R.n2}` : `${R.n}`) + ` / ${R.total}`; }
 function fitView() {
   const vw = stage.clientWidth, vh = stage.clientHeight, cw = R.cv.width, ch = R.cv.height;
   const s = Math.min(vw / cw, vh / ch);
@@ -822,6 +1016,7 @@ function showPop(b, v, animate) {
   stage.insertBefore(el, $("toast"));
   popEl = el; popKey = key;
   placePop(el, b, v, true);
+  if (S.settings.vib && animate) { try { navigator.vibrate?.(14); } catch {} }
 }
 function placePop(el, b, v, animate) {
   const [sx, sy, sw, sh] = JSON.parse(el.dataset.src);
@@ -847,25 +1042,55 @@ function placePop(el, b, v, animate) {
 function apply(animate = true) {
   if (!R.cv) return;
   const b = S.settings.mode === "balloon" && !R.edit && R.bi >= 0 ? R.boxes[R.bi] : null;
-  const v = b ? contextView(b) : fitView();
+  if (b) R.free = null;
+  const v = b ? contextView(b) : (R.free || fitView());
   R.view = v;
   pg.style.transform = `translate(${v.tx}px,${v.ty}px) scale(${v.s})`;
   veil.classList.toggle("on", !!b);
   if (b) showPop(b, v, animate); else hidePop();
   const bc = R.boxes.length;
-  $("rPg").textContent = `${R.n} / ${R.total}` + (S.settings.mode === "balloon" && bc ? ` · Balão ${R.bi + 1}/${bc}` : "");
+  $("rPg").textContent = pageLabel() + (S.settings.mode === "balloon" && bc && R.bi >= 0 ? ` · Balão ${R.bi + 1}/${bc}` : "");
   scheduleAuto(false);
 }
 async function step(d) {
-  if (!R.doc || R.edit) return;
-  if (S.settings.mode === "balloon" && R.boxes.length) {
+  if (!R.doc || R.edit || !$("fim").hidden) return;
+  if (S.settings.mode === "balloon" && R.boxes.length && !R.free) {
     const nb = R.bi + d;
-    if (nb >= -1 && nb < R.boxes.length) { R.bi = nb; apply(); return; }
+    if (nb >= -1 && nb < R.boxes.length) {
+      R.bi = nb;
+      if (d > 0 && nb >= 0) {
+        S.stats.balloons++; if (A.auto) S.stats.autoBalloons++;
+        saveStats(); if (S.stats.balloons % 20 === 0) checkAch();
+      }
+      apply(); return;
+    }
   }
-  const np = R.n + d;
-  if (np < 1 || np > R.total) { toast(np < 1 ? "Início Da Revista" : "Fim Da Revista", 1200); return; }
-  await goPage(np, d < 0 ? "end" : "start");
+  let np = d > 0 ? (R.n2 || R.n) + 1 : R.n - 1;
+  if (np > R.total) { showEnd(); return; }
+  if (np < 1) { toast("Início Da Revista", 1200); return; }
+  if (R.spread && d < 0 && np > 1 && !(await isWide(np)) && np - 1 >= 2 && !(await isWide(np - 1))) np--;
+  await goPage(np, d < 0 ? "end" : "start", d, R.spread);
 }
+function showEnd() {
+  stopAuto();
+  if (popEl) { popEl.remove(); popEl = null; popKey = ""; }
+  veil.classList.remove("on");
+  const c = R.c;
+  markPage(c, R.total, R.total);
+  const nx = nextInSeries(c);
+  $("fimT").textContent = c.title;
+  $("fimS").textContent = nx ? "Edição Concluída! A Próxima Já Está Na Banca." : "Edição Concluída!";
+  const b = $("fimNext");
+  b.hidden = !nx;
+  if (nx) {
+    b.dataset.id = nx.id;
+    b.innerHTML = (S.covers[nx.id] ? `<img alt="" src="${esc(S.covers[nx.id])}">` : `<span class="ph2"></span>`) + `<span><small>Próxima Edição</small>${esc(nx.title)}</span>`;
+  }
+  $("fim").hidden = false;
+}
+$("fimNext").onclick = () => { const id = $("fimNext").dataset.id; $("fim").hidden = true; openComic(id); };
+$("fimLib").onclick = () => closeReader();
+$("fimAgain").onclick = () => { $("fim").hidden = true; goPage(1, "start", 1); };
 function syncButtons() {
   $("rEdit").hidden = !R.edit;
   $("rOpt").hidden = $("rPlay").hidden = R.edit;
@@ -877,6 +1102,8 @@ function syncButtons() {
   $("oHi").checked = S.settings.mode === "balloon";
   $("oAuto").checked = !!S.settings.auto;
   $("oSpd").value = S.settings.wpm;
+  $("oDup").checked = !!S.settings.dup;
+  $("oVib").checked = !!S.settings.vib;
   $("oSpdTxt").textContent = `${S.settings.wpm} Palavras Por Minuto`;
   [["sp1", 150], ["sp2", 220], ["sp3", 320]].forEach(([id, v]) => $(id).setAttribute("aria-pressed", S.settings.wpm === v));
 }
@@ -932,7 +1159,7 @@ function scheduleAuto(force) {
   const key = R.c ? R.c.id + ":" + R.n + ":" + R.bi + ":" + S.settings.mode : "";
   if (!force && A.t && key === A.key) return;
   stopAuto();
-  if (!S.settings.auto || !R.cv || R.edit || $("rd").hidden || $("rDlg").open || document.hidden) return;
+  if (!S.settings.auto || !R.cv || R.edit || R.free || $("rd").hidden || $("rDlg").open || !$("fim").hidden || document.hidden) return;
   const dur = autoDuration();
   A.key = key;
   const bar = $("abar");
@@ -940,10 +1167,8 @@ function scheduleAuto(force) {
   bar.style.transition = `width ${dur}ms linear`; bar.style.width = "100%";
   A.t = setTimeout(async () => {
     A.t = 0; A.key = "";
-    if (S.settings.mode === "balloon" && R.boxes.length ? R.bi >= R.boxes.length - 1 && R.n >= R.total : R.n >= R.total) {
-      S.settings.auto = false; saveSettings(); syncButtons(); stopAuto(); toast("Fim Da Revista", 1500); return;
-    }
-    await step(1);
+    A.auto = true;
+    try { await step(1); } finally { A.auto = false; }
   }, dur);
 }
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopAuto(); else if (R.cv) scheduleAuto(true); });
@@ -961,15 +1186,57 @@ function toPage(e) {
   return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
 }
 
-/* gestos */
-let ptr = null;
+/* gestos: toque, deslizar, pinça (zoom) e toque duplo */
+let ptr = null, pinch = null, lastTap = 0, lastTapXY = null, tapT = 0;
+const pts = new Map();
+const local = e => { const r = stage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+function setView(v) {
+  R.free = v; pg.style.transition = "none";
+  pg.style.transform = `translate(${v.tx}px,${v.ty}px) scale(${v.s})`;
+}
+function clampView(v) {
+  const vw = stage.clientWidth, vh = stage.clientHeight, cw = R.cv.width * v.s, ch = R.cv.height * v.s;
+  const cl = (t, page, view) => page <= view ? (view - page) / 2 : Math.min(0, Math.max(view - page, t));
+  return { s: v.s, tx: cl(v.tx, cw, vw), ty: cl(v.ty, ch, vh) };
+}
+function zoomAt(p, s) {
+  const v0 = R.free || R.view || fitView();
+  return clampView({ s, tx: p.x - (p.x - v0.tx) * (s / v0.s), ty: p.y - (p.y - v0.ty) * (s / v0.s) });
+}
+function leaveBalloon() {
+  if (R.bi >= 0 || popEl) { R.bi = -1; hidePop(); veil.classList.remove("on"); $("rPg").textContent = pageLabel(); }
+}
 stage.addEventListener("pointerdown", e => {
-  if (!R.cv) return;
-  ptr = { x: e.clientX, y: e.clientY, t: Date.now(), p: toPage(e), draft: null };
-  stage.setPointerCapture(e.pointerId);
+  if (!R.cv || e.target.closest("#fim")) return;
+  pts.set(e.pointerId, local(e));
+  try { stage.setPointerCapture(e.pointerId); } catch {}
+  if (pts.size === 2 && !R.edit) {
+    const [a, b] = [...pts.values()];
+    stopAuto(); leaveBalloon();
+    pinch = { d0: Math.hypot(a.x - b.x, a.y - b.y) || 1, m0: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, v0: R.free || R.view || fitView() };
+    ptr = null; return;
+  }
+  if (pts.size > 2) return;
+  ptr = { x: e.clientX, y: e.clientY, t: Date.now(), p: toPage(e), draft: null, v0: R.free ? { ...R.free } : null };
 });
 stage.addEventListener("pointermove", e => {
-  if (!ptr || !R.edit) return;
+  if (!pts.has(e.pointerId)) return;
+  pts.set(e.pointerId, local(e));
+  if (pinch && pts.size >= 2) {
+    const [a, b] = [...pts.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y), m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const fit = fitView().s, v0 = pinch.v0;
+    const sc = Math.max(fit, Math.min(fit * 5, v0.s * d / pinch.d0));
+    setView(clampView({ s: sc, tx: m.x - (pinch.m0.x - v0.tx) * (sc / v0.s), ty: m.y - (pinch.m0.y - v0.ty) * (sc / v0.s) }));
+    return;
+  }
+  if (!ptr) return;
+  if (!R.edit && ptr.v0) {
+    const dx = e.clientX - ptr.x, dy = e.clientY - ptr.y;
+    if (ptr.panned || Math.abs(dx) + Math.abs(dy) > 10) { ptr.panned = true; setView(clampView({ s: ptr.v0.s, tx: ptr.v0.tx + dx, ty: ptr.v0.ty + dy })); }
+    return;
+  }
+  if (!R.edit) return;
   const p = toPage(e), a = ptr.p;
   if (Math.abs(e.clientX - ptr.x) + Math.abs(e.clientY - ptr.y) < 12) return;
   if (!ptr.draft) { ptr.draft = document.createElement("div"); ptr.draft.className = "draft"; $("ed").appendChild(ptr.draft); }
@@ -978,10 +1245,18 @@ stage.addEventListener("pointermove", e => {
   Object.assign(ptr.draft.style, { left: x * cw + "px", top: y * ch + "px", width: w * cw + "px", height: h * ch + "px" });
   ptr.box = { x, y, w, h };
 });
+function endPinch() {
+  pinch = null; pg.style.transition = "";
+  if (R.free && R.free.s <= fitView().s * 1.04) { R.free = null; apply(false); }
+  else scheduleAuto(true);
+}
 stage.addEventListener("pointerup", async e => {
+  pts.delete(e.pointerId);
+  if (pinch) { if (pts.size < 2) endPinch(); return; }
   if (!ptr) return;
   const dx = e.clientX - ptr.x, dy = e.clientY - ptr.y, p = ptr;
   ptr = null;
+  if (p.panned) { pg.style.transition = ""; return; }
   if (R.edit) {
     if (p.draft) {
       if (p.box && p.box.w > 0.02 && p.box.h > 0.01) { R.boxes.push(p.box); await saveBoxes(); }
@@ -993,20 +1268,31 @@ stage.addEventListener("pointerup", async e => {
     return;
   }
   const rtl = S.settings.dir === "rtl";
-  if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) { step((dx < 0) !== rtl ? 1 : -1); return; }
-  const fx = (e.clientX - stage.getBoundingClientRect().left) / stage.clientWidth;
-  if (fx < 0.33) step(rtl ? 1 : -1);
-  else if (fx > 0.67) step(rtl ? -1 : 1);
-  else { R.ui = !R.ui; $("rd").classList.toggle("hide", !R.ui); setTimeout(() => apply(false), 260); }
+  if (!R.free && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) { step((dx < 0) !== rtl ? 1 : -1); return; }
+  const q = local(e), fx = q.x / stage.clientWidth;
+  if (fx < 0.3) { R.free = null; step(rtl ? 1 : -1); return; }
+  if (fx > 0.7) { R.free = null; step(rtl ? -1 : 1); return; }
+  // centro: toque duplo aproxima/afasta; toque simples mostra/esconde as barras
+  const now = Date.now();
+  if (now - lastTap < 300 && lastTapXY && Math.hypot(q.x - lastTapXY.x, q.y - lastTapXY.y) < 40) {
+    clearTimeout(tapT); lastTap = 0;
+    stopAuto();
+    if (R.free) { R.free = null; apply(false); }
+    else { leaveBalloon(); pg.style.transition = ""; R.free = zoomAt(q, fitView().s * 2.5); pg.style.transform = `translate(${R.free.tx}px,${R.free.ty}px) scale(${R.free.s})`; }
+    return;
+  }
+  lastTap = now; lastTapXY = q;
+  clearTimeout(tapT);
+  tapT = setTimeout(() => { R.ui = !R.ui; $("rd").classList.toggle("hide", !R.ui); setTimeout(() => apply(false), 260); }, 300);
 });
-stage.addEventListener("pointercancel", () => { ptr = null; });
+stage.addEventListener("pointercancel", e => { pts.delete(e.pointerId); if (pinch && pts.size < 2) endPinch(); ptr = null; });
 addEventListener("keydown", e => {
   if ($("rd").hidden) return;
   if (e.key === "ArrowRight" || e.key === " ") step(S.settings.dir === "rtl" ? -1 : 1);
   else if (e.key === "ArrowLeft") step(S.settings.dir === "rtl" ? 1 : -1);
   else if (e.key === "Escape") closeReader();
 });
-new ResizeObserver(() => { if (R.cv) apply(false); }).observe(stage);
+new ResizeObserver(() => { if (!R.cv || !R.c) return; if (spreadOn() !== !!R.spread) goPage(R.n, "start"); else if (!R.free) apply(false); }).observe(stage);
 
 $("rBack").onclick = closeReader;
 $("rPrev").onclick = () => step(-1);
@@ -1021,8 +1307,11 @@ $("rPlay").onclick = () => {
 };
 $("oHi").onchange = e => {
   S.settings.mode = e.target.checked ? "balloon" : "page";
-  R.bi = -1; saveSettings(); syncButtons(); apply();
+  R.bi = -1; saveSettings(); syncButtons();
+  if (spreadOn() !== !!R.spread) goPage(R.n, "start"); else apply();
 };
+$("oDup").onchange = e => { S.settings.dup = e.target.checked; saveSettings(); if (spreadOn() !== !!R.spread) goPage(R.n, "start"); };
+$("oVib").onchange = e => { S.settings.vib = e.target.checked; saveSettings(); };
 $("oAuto").onchange = e => { S.settings.auto = e.target.checked; saveSettings(); syncButtons(); };
 $("oSpd").oninput = e => { S.settings.wpm = +e.target.value; saveSettings(); syncButtons(); };
 [["sp1", 150], ["sp2", 220], ["sp3", 320]].forEach(([id, v]) => $(id).onclick = () => { S.settings.wpm = v; saveSettings(); syncButtons(); });
@@ -1099,7 +1388,7 @@ $("bAdd").onclick = $("eAdd").onclick = () => $("file").click();
 $("file").onchange = e => { addLocal([...e.target.files]); e.target.value = ""; };
 $("q").oninput = e => { S.q = e.target.value; render(); };
 $("chips").onclick = e => { const b = e.target.closest(".chip"); if (b) { S.filter = b.dataset.s; render(); } };
-$("main").onclick = e => { const b = e.target.closest(".card"); if (b) openComic(b.dataset.id); };
+$("main").onclick = e => { const b = e.target.closest(".card"); if (!b) return; if (b.dataset.act === "read") openComic(b.dataset.id); else openDetail(b.dataset.id); };
 
 /* ---------- início ---------- */
 (async () => {
@@ -1107,6 +1396,9 @@ $("main").onclick = e => { const b = e.target.closest(".card"); if (b) openComic
   S.local = (await get("kv", "localList")) || [];
   S.drive = DRIVE_OK ? ((await get("kv", "driveList")) || []) : [];
   S.progress = (await get("kv", "progress")) || {};
+  S.favs = (await get("kv", "favs")) || {};
+  Object.assign(S.stats, (await get("kv", "stats")) || {});
+  checkAch.last = level().n;
   for (const c of allComics()) { const u = await get("covers", c.id); if (u) S.covers[c.id] = u; }
   if (!pdfjs) status("Não Consegui Carregar O Leitor De PDF. Verifique A Internet.");
   renderAcct(); syncButtons(); render();
@@ -1114,8 +1406,9 @@ $("main").onclick = e => { const b = e.target.closest(".card"); if (b) openComic
   if (DRIVE_OK && (await get("kv", "gSigned")) && S.settings.folderId) {
     getToken(false).then(() => { renderAcct(); return listDrive(); }).catch(() => status("Entre Com Google Para Atualizar A Pasta"));
   }
+  setTimeout(() => $("splash").remove(), 1800);
   if (!IN_CLAUDE && "serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 })();
 
-window.__gibiteca = { detectBalloons, readingOrder, seriesFromName };
+window.__gibiteca = { detectBalloons, readingOrder, seriesFromName, R, S, spreadOn };
 }
